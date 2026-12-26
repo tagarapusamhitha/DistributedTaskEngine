@@ -147,6 +147,33 @@ def test_worker_heartbeat_updates_status_and_current_task(
     assert record.last_heartbeat_at is not None
 
 
+def test_active_worker_heartbeat_renews_task_lease(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = create_task(worker_sessions, "Long-running task", status="in_progress")
+    stale_timestamp = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+        minutes=10
+    )
+    with worker_sessions() as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        task.updated_at = stale_timestamp
+        db.commit()
+
+    monkeypatch.setattr(worker, "WORKER_ID", "lease-renewal-worker")
+    worker._register_worker()
+    worker._set_local_worker_state("active", task_id)
+
+    worker._heartbeat_once()
+    worker._recover_stale_tasks()
+
+    task = load_task(worker_sessions, task_id)
+    assert task.status == "in_progress"
+    assert task.retry_count == 0
+    assert task.updated_at > stale_timestamp
+
+
 def test_worker_shutdown_marks_registry_record_offline(
     worker_sessions: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,

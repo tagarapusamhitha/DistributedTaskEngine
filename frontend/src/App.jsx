@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -184,6 +184,7 @@ function TasksPage() {
   const [showForm, setShowForm] = useState(false);
   const [selectedTask, setSelectedTask] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailRequestId = useRef(0);
 
   const loadTasks = useCallback(async (signal) => {
     setLoading(true);
@@ -200,7 +201,10 @@ function TasksPage() {
   useEffect(() => {
     const controller = new AbortController();
     loadTasks(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      detailRequestId.current += 1;
+    };
   }, [loadTasks]);
 
   const filteredTasks = useMemo(() => tasks.filter((task) => {
@@ -211,14 +215,16 @@ function TasksPage() {
   }), [tasks, search, statusFilter, priorityFilter]);
 
   const openTask = async (taskId) => {
+    const requestId = ++detailRequestId.current;
     setDetailLoading(true);
     setSelectedTask(null);
     try {
-      setSelectedTask(await api.task(taskId));
+      const task = await api.task(taskId);
+      if (requestId === detailRequestId.current) setSelectedTask(task);
     } catch (loadError) {
-      setError(loadError);
+      if (requestId === detailRequestId.current) setError(loadError);
     } finally {
-      setDetailLoading(false);
+      if (requestId === detailRequestId.current) setDetailLoading(false);
     }
   };
 
@@ -474,6 +480,7 @@ function DeadLetterPage() {
   const [selected, setSelected] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const detailRequestId = useRef(0);
   const { refresh: refreshMonitoring } = useMonitoring();
   const load = useCallback(async (signal) => {
     setLoading(true);
@@ -489,18 +496,23 @@ function DeadLetterPage() {
   useEffect(() => {
     const controller = new AbortController();
     load(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      detailRequestId.current += 1;
+    };
   }, [load]);
 
   const openRecord = async (taskId) => {
+    const requestId = ++detailRequestId.current;
     setSelected(null);
     setDetailLoading(true);
     try {
-      setSelected(await api.deadLetter(taskId));
+      const record = await api.deadLetter(taskId);
+      if (requestId === detailRequestId.current) setSelected(record);
     } catch (detailError) {
-      setError(detailError);
+      if (requestId === detailRequestId.current) setError(detailError);
     } finally {
-      setDetailLoading(false);
+      if (requestId === detailRequestId.current) setDetailLoading(false);
     }
   };
   const retry = async (record) => {

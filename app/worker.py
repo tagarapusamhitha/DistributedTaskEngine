@@ -139,6 +139,15 @@ def _heartbeat_once() -> None:
             db.rollback()
             _register_worker()
             return
+        if status == "active" and task_id is not None:
+            db.execute(
+                update(Task)
+                .where(
+                    Task.task_id == task_id,
+                    Task.status == "in_progress",
+                )
+                .values(updated_at=func.current_timestamp())
+            )
         db.commit()
 
 

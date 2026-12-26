@@ -261,6 +261,14 @@ class Settings:
         )
         if environment == "production" and settings.auto_migrate:
             raise ValueError("AUTO_MIGRATE must be false in production")
+        if (
+            settings.worker_stale_task_timeout_seconds
+            <= settings.worker_heartbeat_interval_seconds
+        ):
+            raise ValueError(
+                "WORKER_STALE_TASK_TIMEOUT_SECONDS must be greater than "
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS"
+            )
         if "*" in settings.cors_allowed_origins:
             raise ValueError(
                 "CORS_ALLOWED_ORIGINS cannot include '*' when credentials may be used"

@@ -479,8 +479,31 @@ def test_get_missing_task_returns_404(client: TestClient) -> None:
     assert response.json() == {"detail": "Task not found"}
 
 
-def test_delete_task(client: TestClient) -> None:
+def test_delete_task_removes_queued_copy(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created = client.post("/tasks", json={"name": "Remove me"}).json()
+    removed: list[str] = []
+    monkeypatch.setattr(task_api, "remove_task_from_queues", removed.append)
+
+    response = client.delete(f"/tasks/{created['task_id']}")
+
+    assert response.status_code == 204
+    assert client.get(f"/tasks/{created['task_id']}").status_code == 404
+    assert removed == [created["task_id"]]
+
+
+def test_delete_succeeds_when_redis_queue_cleanup_fails(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = client.post("/tasks", json={"name": "Remove during Redis outage"}).json()
+
+    def fail_cleanup(_: str) -> None:
+        raise RedisError("Redis is unavailable")
+
+    monkeypatch.setattr(task_api, "remove_task_from_queues", fail_cleanup)
 
     response = client.delete(f"/tasks/{created['task_id']}")
 

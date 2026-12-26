@@ -23,6 +23,17 @@ def test_zero_database_pool_overflow_is_supported() -> None:
     assert config.database_max_overflow == 0
 
 
+def test_stale_task_timeout_must_exceed_worker_heartbeat_interval() -> None:
+    with pytest.raises(ValueError, match="must be greater than"):
+        Settings.from_environment(
+            {
+                "APP_ENV": "test",
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS": "10",
+                "WORKER_STALE_TASK_TIMEOUT_SECONDS": "10",
+            }
+        )
+
+
 def test_production_requires_postgresql_redis_and_explicit_migration_policy() -> None:
     with pytest.raises(ValueError, match="DATABASE_URL is required"):
         Settings.from_environment({"APP_ENV": "production"})

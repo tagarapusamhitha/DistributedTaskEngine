@@ -132,6 +132,14 @@ def delete_task(task_id: str, db: DbSession) -> Response:
         "Task deleted.",
         extra={"event": "task.deleted", "task_id": task_id},
     )
+    try:
+        remove_task_from_queues(task_id)
+    except RedisError as exc:
+        logger.warning(
+            "Task %s was deleted from the database but Redis cleanup failed.",
+            task_id,
+            exc_info=exc,
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

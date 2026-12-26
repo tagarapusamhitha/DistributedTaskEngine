@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import json
 import math
+from pathlib import Path
 import statistics
 import time
 from urllib.error import HTTPError, URLError
@@ -88,10 +89,17 @@ def ensure_isolated_database(database_url: str) -> None:
         "",
         ":memory:",
     ):
-        database_path = (ROOT_DIR / url.database).resolve()
-        if database_path == (ROOT_DIR / "tasks.db").resolve():
+        database_path = Path(url.database)
+        if not database_path.is_absolute():
+            database_path = ROOT_DIR / database_path
+        resolved_database_path = database_path.resolve()
+        if (
+            resolved_database_path == ROOT_DIR
+            or ROOT_DIR in resolved_database_path.parents
+        ):
             raise ValueError(
-                "Refusing to benchmark the developer tasks.db; use an isolated database"
+                "Refusing to benchmark SQLite files inside the repository; "
+                "use an isolated database outside it"
             )
 
 
@@ -177,6 +185,39 @@ def collect_execution_metrics(
     }
 
 
+def summarize_completion(
+    task_ids: list[str],
+    task_statuses: dict[str, str],
+    *,
+    observed: bool,
+) -> dict[str, int | float | None | bool]:
+    if not observed:
+        return {
+            "completion_observed": False,
+            "completed": None,
+            "failed": None,
+            "terminal": None,
+            "completion_rate": None,
+            "successful_task_rate": None,
+            "timed_out_or_missing": None,
+        }
+
+    completed = sum(status == "completed" for status in task_statuses.values())
+    failed = sum(status == "failed" for status in task_statuses.values())
+    terminal = completed + failed
+    return {
+        "completion_observed": True,
+        "completed": completed,
+        "failed": failed,
+        "terminal": terminal,
+        "completion_rate": round(terminal / len(task_ids), 4) if task_ids else None,
+        "successful_task_rate": (
+            round(completed / len(task_ids), 4) if task_ids else None
+        ),
+        "timed_out_or_missing": max(len(task_ids) - terminal, 0),
+    }
+
+
 def run(args: argparse.Namespace) -> dict[str, object]:
     ensure_isolated_database(args.database_url)
     run_id = uuid4().hex[:12]
@@ -223,6 +264,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
 
     submit_duration = time.perf_counter() - submission_started
     task_statuses: dict[str, str] = {}
+    completion_observed = False
     deadline = time.monotonic() + args.completion_timeout
     while task_ids and time.monotonic() < deadline:
         status_code, task_list, _ = request_json(
@@ -231,6 +273,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             timeout=args.request_timeout,
         )
         if status_code == 200 and isinstance(task_list, list):
+            completion_observed = True
             submitted = set(task_ids)
             task_statuses = {
                 task["task_id"]: task["status"]
@@ -246,11 +289,6 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             break
         time.sleep(args.poll_interval)
 
-    terminal_count = sum(
-        status in {"completed", "failed"} for status in task_statuses.values()
-    )
-    completed_count = sum(status == "completed" for status in task_statuses.values())
-    failure_count = sum(status == "failed" for status in task_statuses.values())
     task_measurements = collect_execution_metrics(args.database_url, task_ids)
     return {
         "workload": {
@@ -271,16 +309,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             "error_rate": round(request_errors / args.count, 4),
         },
         "tasks": {
-            "completed": completed_count,
-            "failed": failure_count,
-            "terminal": terminal_count,
-            "completion_rate": round(terminal_count / len(task_ids), 4)
-            if task_ids
-            else None,
-            "successful_task_rate": round(completed_count / len(task_ids), 4)
-            if task_ids
-            else None,
-            "timed_out_or_missing": max(len(task_ids) - terminal_count, 0),
+            **summarize_completion(
+                task_ids,
+                task_statuses,
+                observed=completion_observed,
+            ),
         },
         **task_measurements,
     }

@@ -26,6 +26,20 @@ migration job, the API, one scheduler, scalable workers, and Nginx serving the
 frontend. Monitoring includes both task-level state and execution-attempt
 history; these are distinct metrics.
 
+## Technology stack
+
+- **API:** FastAPI, Pydantic request/response models, Uvicorn.
+- **Persistence:** SQLAlchemy; SQLite for development/tests and PostgreSQL for
+  the Compose production-shaped stack.
+- **Queue and scheduler:** Redis lists plus a database-backed task registry and
+  scheduler.
+- **Migrations:** Alembic.
+- **Workers:** independent Python processes with database-conditional task
+  claims, retries, heartbeats, and recovery.
+- **Dashboard:** React, Vite, and Nginx.
+- **Verification:** pytest, Vitest/Testing Library, GitHub Actions, and an
+  opt-in Python HTTP load runner.
+
 ## Project layout
 
 | Path | Purpose |
@@ -60,10 +74,16 @@ In PowerShell, from the repository root:
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Start Redis separately (for example, with a local Redis installation), then
+Start a local Redis service. For a development-only container option:
+
+```powershell
+docker run --rm --name dte-redis -p 6379:6379 redis:8-alpine
+```
+
+Or use a local Redis installation/WSL and set `REDIS_URL` accordingly. Then
 start the API:
 
 ```powershell
@@ -71,6 +91,13 @@ start the API:
 ```
 
 For development, API startup applies the Alembic schema migration by default.
+The same migration can be invoked explicitly (also useful when automatic
+migration is disabled):
+
+```powershell
+.\.venv\Scripts\python.exe -m app.migrate
+```
+
 Run workers and scheduler in separate terminals:
 
 ```powershell
@@ -225,6 +252,25 @@ task, dead-letter, health, and monitoring routes are unchanged. Monitoring
 schemas, sample responses, endpoint semantics, and metric definitions are in
 [MONITORING.md](./MONITORING.md).
 
+Primary routes:
+
+| Route | Behavior |
+| --- | --- |
+| `POST /tasks` | Validate and persist a task; optional `Idempotency-Key` header and timezone-aware `scheduled_at`. |
+| `GET /tasks`, `GET /tasks/{task_id}` | List all tasks or read one task. The list is currently unpaginated. |
+| `POST /tasks/{task_id}/cancel` | Atomically cancel a pending task; returns `409` if it is no longer pending. |
+| `DELETE /tasks/{task_id}` | Delete the task row. This is not a cancellation mechanism for in-progress work. |
+| `GET /dead-letter-tasks`, `GET /dead-letter-tasks/{task_id}` | List or inspect persistent DLQ records. |
+| `POST /dead-letter-tasks/{task_id}/retry` | Redrive the same task ID; `202` on acceptance and `404`/`409` on unavailable states. |
+| `GET /health`, `/health/live`, `/health/ready` | Process health, liveness, and dependency readiness. Readiness requires the database and Redis. |
+| `GET /monitoring/overview`, `/metrics`, `/workers`, `/queues`, `/failures` | Current monitoring snapshots; see the endpoint schemas in `MONITORING.md`. |
+
+`TaskCreate` currently includes a status field with the task-status enum. Omit
+it for normal submissions so the task starts `pending`; accepting other
+initial statuses can create terminal-looking rows without a worker execution.
+This compatibility behavior is documented as an audit finding rather than
+silently changing the established request contract.
+
 There is **no authentication or authorization** in this project. Do not expose
 the API to an untrusted network as-is. Put it behind an authenticated gateway
 or implement an application auth design before public deployment. CORS is not
@@ -315,13 +361,25 @@ Language (build 26300), AMD Ryzen 7 7445HS (6 cores / 12 logical processors),
 16 GiB RAM, and Python 3.14.6. No scheduler or worker was running, and the
 completion polling window was explicitly set to zero.
 
-Observed HTTP results: 100 accepted, 0 request errors, 18.520 submissions/s,
-average latency 516.600 ms, p50 485.819 ms, p95 674.551 ms, p99 801.447 ms.
-There were no execution attempts or queue-wait measurements. The runner
-reported zero terminal tasks because no completion poll ran; this is **not**
-an execution-throughput or completion benchmark. It verifies request behavior
-under Redis unavailability only. Docker and a local Redis server were not
-available to run a full worker/scheduler workload on this machine.
+Observed HTTP results from the latest run: 100 accepted, 0 request errors,
+19.308 submissions/s, average latency 482.832 ms, p50 455.446 ms, p95
+661.762 ms, p99 771.718 ms. There were no execution attempts or queue-wait
+measurements, and no completion poll was performed. Completion metrics are
+therefore unobserved, not zero. This verifies request behavior under Redis
+unavailability only; it is **not** an execution-throughput or completion
+benchmark. Docker and a local Redis server were not available to run a full
+worker/scheduler workload on this machine.
+
+## Project and interview documents
+
+- [PROJECT_WALKTHROUGH.md](./PROJECT_WALKTHROUGH.md) explains the architecture,
+  request paths, worker coordination, recovery, deployment, and limitations.
+- [INTERVIEW_PREP.md](./INTERVIEW_PREP.md) contains project-specific interview
+  questions and difficult follow-ups with references to the implementation.
+- [RESUME_PROJECT.md](./RESUME_PROJECT.md) provides feature-accurate resume and
+  interview descriptions.
+- [FINAL_AUDIT.md](./FINAL_AUDIT.md) records verification status, findings,
+  trade-offs, and recommended next steps.
 
 ## Known limitations
 

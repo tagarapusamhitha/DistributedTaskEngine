@@ -138,6 +138,47 @@ describe("operations dashboard", () => {
     expect(screen.getByText("No matching tasks")).toBeInTheDocument();
   });
 
+  it("does not let an older task detail request replace the latest selection", async () => {
+    const user = userEvent.setup();
+    const backend = mockBackend();
+    let resolvePending;
+    let resolveCompleted;
+    const fetchMock = vi.fn((url, options = {}) => {
+      const path = new URL(url, "http://localhost").pathname;
+      if (path === "/tasks/t-pending") {
+        return new Promise((resolve) => {
+          resolvePending = () => resolve(response(initialTasks[0]));
+        });
+      }
+      if (path === "/tasks/t-done") {
+        return new Promise((resolve) => {
+          resolveCompleted = () => resolve(response(initialTasks[1]));
+        });
+      }
+      return backend(url, options);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    await openPage(user, "Tasks");
+    await user.click(await screen.findByRole("button", { name: "Pending report" }));
+    await user.click(screen.getByRole("button", { name: "Completed export" }));
+
+    resolveCompleted();
+    expect(
+      await screen.findByRole("heading", { name: "Completed export" }),
+    ).toBeInTheDocument();
+    resolvePending();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "Completed export" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("heading", { name: "Pending report" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it("confirms and cancels an eligible pending task", async () => {
     const user = userEvent.setup();
     render(<App />);
