@@ -6,33 +6,57 @@ from alembic.config import Config
 from sqlalchemy import Engine, create_engine, event, exists, inspect, insert, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.engine import Connection, URL, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import QueuePool, StaticPool
 
-from app.config import ROOT_DIR, settings
+from app.config import ROOT_DIR, Settings, settings
 
 
 DATABASE_PATH = ROOT_DIR / "tasks.db"
 DATABASE_URL = make_url(settings.database_url)
-engine_options: dict[str, object] = {
-    "pool_pre_ping": True,
-    "pool_timeout": settings.database_pool_timeout_seconds,
-    "pool_recycle": settings.database_pool_recycle_seconds,
-}
-if DATABASE_URL.get_backend_name() == "sqlite":
-    engine_options["connect_args"] = {
-        "check_same_thread": False,
-        "timeout": settings.sqlite_busy_timeout_ms / 1000,
+
+
+def _engine_options(
+    database_url: URL,
+    config: Settings,
+) -> dict[str, object]:
+    options: dict[str, object] = {
+        "pool_pre_ping": True,
+        "pool_recycle": config.database_pool_recycle_seconds,
     }
-    if DATABASE_URL.database in (None, "", ":memory:"):
-        from sqlalchemy.pool import StaticPool
+    if database_url.get_backend_name() == "sqlite":
+        options["connect_args"] = {
+            "check_same_thread": False,
+            "timeout": config.sqlite_busy_timeout_ms / 1000,
+        }
+        if database_url.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
+        else:
+            options["poolclass"] = QueuePool
+            options["pool_timeout"] = config.database_pool_timeout_seconds
+        return options
 
-        engine_options["poolclass"] = StaticPool
-else:
-    engine_options["pool_size"] = settings.database_pool_size
-    engine_options["max_overflow"] = settings.database_max_overflow
+    options.update(
+        {
+            "poolclass": QueuePool,
+            "pool_size": config.database_pool_size,
+            "max_overflow": config.database_max_overflow,
+            "pool_timeout": config.database_pool_timeout_seconds,
+        }
+    )
+    return options
 
-engine = create_engine(DATABASE_URL, **engine_options)
+
+def create_database_engine(
+    database_url: str | URL,
+    config: Settings = settings,
+) -> Engine:
+    parsed_url = make_url(database_url)
+    return create_engine(parsed_url, **_engine_options(parsed_url, config))
+
+
+engine = create_database_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 

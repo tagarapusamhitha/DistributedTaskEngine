@@ -3,8 +3,65 @@ from pathlib import Path
 import pytest
 from sqlalchemy import URL, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import QueuePool, StaticPool
 
-from app.database import migrate_database
+from app.config import Settings
+from app.database import create_database_engine, migrate_database
+
+
+def test_in_memory_sqlite_engine_uses_supported_static_pool_options() -> None:
+    config = Settings.from_environment(
+        {"APP_ENV": "test", "DATABASE_URL": "sqlite://"}
+    )
+    engine = create_database_engine(config.database_url, config)
+
+    try:
+        assert isinstance(engine.pool, StaticPool)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_file_engine_retains_queue_pool_behavior(tmp_path: Path) -> None:
+    config = Settings.from_environment({"APP_ENV": "test"})
+    database_url = URL.create("sqlite", database=str(tmp_path / "development.db"))
+    engine = create_database_engine(database_url, config)
+
+    try:
+        assert isinstance(engine.pool, QueuePool)
+        assert engine.pool._timeout == config.database_pool_timeout_seconds
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_engine_retains_configured_queue_pool_options() -> None:
+    config = Settings.from_environment(
+        {
+            "APP_ENV": "test",
+            "DATABASE_URL": (
+                "postgresql+psycopg://test:test@localhost:5432/distributed_tasks"
+            ),
+            "DATABASE_POOL_SIZE": "7",
+            "DATABASE_MAX_OVERFLOW": "3",
+            "DATABASE_POOL_TIMEOUT_SECONDS": "17",
+            "DATABASE_POOL_RECYCLE_SECONDS": "321",
+        }
+    )
+    engine = create_database_engine(config.database_url, config)
+
+    try:
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        assert pool.size() == 7
+        assert pool._max_overflow == 3
+        assert pool._timeout == 17
+        assert pool._recycle == 321
+        assert pool._pre_ping is True
+    finally:
+        engine.dispose()
 
 
 def test_sqlite_migration_adds_schedule_fields_without_losing_data(

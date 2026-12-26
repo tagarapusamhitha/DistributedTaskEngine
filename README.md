@@ -55,8 +55,8 @@ history; these are distinct metrics.
 
 ## Requirements
 
-- Python 3.12 or newer supported by the pinned dependencies (Docker uses Python
-  3.14).
+- CI is configured to test CPython 3.12 and 3.14 (Docker uses Python 3.14).
+  Python 3.13 is not currently included in the CI matrix.
 - Node.js 24 and npm for frontend development.
 - Redis for local task scheduling.
 - PostgreSQL for containerized/multi-replica production-style operation.
