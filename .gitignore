@@ -4,6 +4,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 tasks.db
+frontend/node_modules/
+frontend/dist/
 
 # SQLite databases and backups
 *.db
