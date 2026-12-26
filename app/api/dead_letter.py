@@ -75,4 +75,12 @@ def retry_dead_letter_task(task_id: str, db: DbSession) -> TaskRead:
             exc_info=exc,
         )
 
+    logger.info(
+        "Dead-letter task was manually retried.",
+        extra={
+            "event": "dlq.redriven",
+            "task_id": task_id,
+            "priority": result.task.priority,
+        },
+    )
     return result.task

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app import scheduler
 from app.database import Base
-from app.models import DeadLetterTask, Task
+from app.models import DeadLetterTask, Task, TaskExecution, WorkerRecord
 from app.services import task_service
 from app import worker
 
@@ -27,6 +27,7 @@ def worker_sessions(
     Base.metadata.create_all(bind=engine)
     test_sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     monkeypatch.setattr(worker, "SessionLocal", test_sessions)
+    monkeypatch.setattr(worker, "engine", engine)
     monkeypatch.setattr(scheduler, "SessionLocal", test_sessions)
     yield test_sessions
     engine.dispose()
@@ -73,6 +74,8 @@ def test_successful_task_is_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     task_id = create_task(worker_sessions, "Successful task")
+    monkeypatch.setattr(worker, "WORKER_ID", "worker-success-test")
+    worker._register_worker()
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
 
     worker.process_task(task_id)
@@ -82,6 +85,84 @@ def test_successful_task_is_completed(
     assert task.retry_count == 0
     assert task.last_error is None
     assert load_dead_letter_task(worker_sessions, task_id) is None
+    with worker_sessions() as db:
+        execution = db.scalar(
+            select(TaskExecution).where(TaskExecution.task_id == task_id)
+        )
+        worker_record = db.get(WorkerRecord, "worker-success-test")
+    assert execution is not None
+    assert execution.outcome == "succeeded"
+    assert execution.duration_ms is not None
+    assert worker_record is not None
+    assert worker_record.status == "idle"
+    assert worker_record.current_task_id is None
+    assert worker_record.completed_task_count == 1
+    assert worker_record.failed_task_count == 0
+    assert worker_record.total_processed_task_count == 1
+
+
+def test_worker_registration_is_idempotent_and_workers_are_independent(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "WORKER_ID", "worker-a")
+    worker._register_worker()
+    with worker_sessions() as db:
+        record = db.get(WorkerRecord, "worker-a")
+        assert record is not None
+        record.completed_task_count = 3
+        record.total_processed_task_count = 4
+        db.commit()
+
+    worker._register_worker()
+    monkeypatch.setattr(worker, "WORKER_ID", "worker-b")
+    worker._register_worker()
+
+    with worker_sessions() as db:
+        worker_a = db.get(WorkerRecord, "worker-a")
+        worker_b = db.get(WorkerRecord, "worker-b")
+        count = db.scalar(select(func.count()).select_from(WorkerRecord))
+    assert worker_a is not None and worker_b is not None
+    assert worker_a.completed_task_count == 3
+    assert worker_a.total_processed_task_count == 4
+    assert worker_b.worker_id == "worker-b"
+    assert count == 2
+
+
+def test_worker_heartbeat_updates_status_and_current_task(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "WORKER_ID", "heartbeat-worker")
+    worker._register_worker()
+    worker._set_local_worker_state("active", "heartbeat-task")
+
+    worker._heartbeat_once()
+
+    with worker_sessions() as db:
+        record = db.get(WorkerRecord, "heartbeat-worker")
+    assert record is not None
+    assert record.status == "active"
+    assert record.current_task_id == "heartbeat-task"
+    assert record.last_heartbeat_at is not None
+
+
+def test_worker_shutdown_marks_registry_record_offline(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "WORKER_ID", "shutdown-worker")
+    monkeypatch.setattr(worker, "worker_heartbeat_interval", lambda: 0.01)
+    stop_event = Event()
+    stop_event.set()
+
+    worker.start_worker(stop_event)
+
+    with worker_sessions() as db:
+        record = db.get(WorkerRecord, "shutdown-worker")
+    assert record is not None
+    assert record.status == "offline"
+    assert record.current_task_id is None
 
 
 def test_failed_task_succeeds_after_one_retry(

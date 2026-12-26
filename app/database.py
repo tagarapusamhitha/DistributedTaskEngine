@@ -165,6 +165,88 @@ def migrate_database(target_engine: Engine = engine) -> None:
             "ix_dead_letter_tasks_resolved_failed_at "
             "ON dead_letter_tasks (resolved_at, failed_at)"
         )
+        dead_letter_columns = {
+            column["name"]
+            for column in inspect(connection).get_columns("dead_letter_tasks")
+        }
+        if "redrive_count" not in dead_letter_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE dead_letter_tasks "
+                "ADD COLUMN redrive_count INTEGER NOT NULL DEFAULT 0"
+            )
+
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS task_creation_events (
+                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                created_at DATETIME NOT NULL
+            )
+            """
+        )
+        if inspect(connection).has_table("tasks"):
+            connection.exec_driver_sql(
+                "INSERT OR IGNORE INTO task_creation_events (task_id, created_at) "
+                "SELECT task_id, created_at FROM tasks"
+            )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_task_creation_events_created_at "
+            "ON task_creation_events (created_at)"
+        )
+
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS task_executions (
+                execution_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id VARCHAR(36) NOT NULL,
+                worker_id VARCHAR(255) NOT NULL,
+                started_at DATETIME NOT NULL,
+                finished_at DATETIME,
+                duration_ms FLOAT,
+                outcome VARCHAR(20) NOT NULL DEFAULT 'running',
+                retry_attempt BOOLEAN NOT NULL DEFAULT 0,
+                error_category VARCHAR(200),
+                CONSTRAINT check_task_execution_outcome
+                    CHECK (outcome IN ('running', 'succeeded', 'failed', 'interrupted'))
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_task_executions_task_started "
+            "ON task_executions (task_id, started_at)"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_task_executions_outcome_finished "
+            "ON task_executions (outcome, finished_at)"
+        )
+
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS workers (
+                worker_id VARCHAR(255) NOT NULL PRIMARY KEY,
+                host_name VARCHAR(255) NOT NULL,
+                process_id INTEGER NOT NULL,
+                worker_version VARCHAR(64),
+                status VARCHAR(20) NOT NULL,
+                started_at DATETIME NOT NULL,
+                last_heartbeat_at DATETIME NOT NULL,
+                current_task_id VARCHAR(36),
+                completed_task_count INTEGER NOT NULL DEFAULT 0,
+                failed_task_count INTEGER NOT NULL DEFAULT 0,
+                total_processed_task_count INTEGER NOT NULL DEFAULT 0,
+                CONSTRAINT check_worker_status
+                    CHECK (status IN ('active', 'idle', 'offline'))
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_workers_status_heartbeat "
+            "ON workers (status, last_heartbeat_at)"
+        )
+        if inspect(connection).has_table("tasks"):
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_tasks_status_scheduled_at "
+                "ON tasks (status, scheduled_at)"
+            )
 
 
 class Base(DeclarativeBase):

@@ -1,29 +1,36 @@
 
 import logging
 import os
+import platform
+import socket
+import threading
 import time
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 from redis.exceptions import RedisError
-from sqlalchemy import case, func, literal_column, or_, select, update
+from sqlalchemy import case, exists, func, literal_column, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal
-from app.models import DeadLetterTask, Task
+from app.config import worker_heartbeat_interval
+from app.database import Base, SessionLocal, engine, migrate_database
+from app.logging_config import configure_logging
+from app.models import DeadLetterTask, Task, TaskExecution, WorkerRecord
 from app.queue import dequeue_task
 from app.scheduler import enqueue_due_task, utc_now_naive
 
 
-WORKER_ID = os.getenv("WORKER_ID", "worker-1")
-STALE_TASK_TIMEOUT_SECONDS = 300
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
+WORKER_ID = os.getenv("WORKER_ID") or (
+    f"{socket.gethostname()}-{os.getpid()}-{uuid4().hex[:8]}"
 )
-
+WORKER_VERSION = os.getenv("WORKER_VERSION") or platform.python_version()
+STALE_TASK_TIMEOUT_SECONDS = 300
 logger = logging.getLogger(__name__)
+_worker_state_lock = threading.Lock()
+_worker_status = "idle"
+_current_task_id: str | None = None
 
 
 def _execute_task(task: Task) -> None:
@@ -31,6 +38,206 @@ def _execute_task(task: Task) -> None:
         raise ValueError("Simulated task processing failure")
 
     time.sleep(3)
+
+
+def _set_local_worker_state(status: str, task_id: str | None) -> None:
+    global _worker_status, _current_task_id
+    with _worker_state_lock:
+        _worker_status = status
+        _current_task_id = task_id
+
+
+def _local_worker_state() -> tuple[str, str | None]:
+    with _worker_state_lock:
+        return _worker_status, _current_task_id
+
+
+def _register_worker() -> None:
+    now = utc_now_naive()
+    statement = sqlite_insert(WorkerRecord).values(
+        worker_id=WORKER_ID,
+        host_name=socket.gethostname(),
+        process_id=os.getpid(),
+        worker_version=WORKER_VERSION,
+        status="idle",
+        started_at=now,
+        last_heartbeat_at=now,
+        current_task_id=None,
+        completed_task_count=0,
+        failed_task_count=0,
+        total_processed_task_count=0,
+    )
+    with SessionLocal() as db:
+        db.execute(
+            statement.on_conflict_do_update(
+                index_elements=[WorkerRecord.worker_id],
+                set_={
+                    "host_name": statement.excluded.host_name,
+                    "process_id": statement.excluded.process_id,
+                    "worker_version": statement.excluded.worker_version,
+                    "status": "idle",
+                    "started_at": now,
+                    "last_heartbeat_at": now,
+                    "current_task_id": None,
+                },
+            )
+        )
+        db.commit()
+    _set_local_worker_state("idle", None)
+    logger.info(
+        "Worker registered.",
+        extra={
+            "event": "worker.registered",
+            "worker_id": WORKER_ID,
+            "host_name": socket.gethostname(),
+            "process_id": os.getpid(),
+        },
+    )
+
+
+def _update_worker_record(
+    db: Session,
+    status: str,
+    task_id: str | None,
+    *,
+    processed_delta: int = 0,
+    completed_delta: int = 0,
+    failed_delta: int = 0,
+) -> None:
+    db.execute(
+        update(WorkerRecord)
+        .where(WorkerRecord.worker_id == WORKER_ID)
+        .values(
+            status=status,
+            current_task_id=task_id,
+            last_heartbeat_at=func.current_timestamp(),
+            total_processed_task_count=(
+                WorkerRecord.total_processed_task_count + processed_delta
+            ),
+            completed_task_count=(
+                WorkerRecord.completed_task_count + completed_delta
+            ),
+            failed_task_count=WorkerRecord.failed_task_count + failed_delta,
+        )
+    )
+
+
+def _heartbeat_once() -> None:
+    status, task_id = _local_worker_state()
+    with SessionLocal() as db:
+        result = db.execute(
+            update(WorkerRecord)
+            .where(WorkerRecord.worker_id == WORKER_ID)
+            .values(
+                status=status,
+                current_task_id=task_id,
+                last_heartbeat_at=func.current_timestamp(),
+            )
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            _register_worker()
+            return
+        db.commit()
+
+
+def _heartbeat_loop(
+    stop_event: threading.Event,
+    interval_seconds: float,
+) -> None:
+    outage_logged = False
+    while not stop_event.wait(interval_seconds):
+        try:
+            _heartbeat_once()
+        except SQLAlchemyError:
+            if not outage_logged:
+                logger.exception(
+                    "Worker heartbeat update failed.",
+                    extra={
+                        "event": "worker.heartbeat_failed",
+                        "worker_id": WORKER_ID,
+                    },
+                )
+                outage_logged = True
+        else:
+            if outage_logged:
+                logger.info(
+                    "Worker heartbeat updates resumed.",
+                    extra={
+                        "event": "worker.heartbeat_resumed",
+                        "worker_id": WORKER_ID,
+                    },
+                )
+                outage_logged = False
+
+
+def _mark_worker_stopped() -> None:
+    _set_local_worker_state("idle", None)
+    with SessionLocal() as db:
+        db.execute(
+            update(WorkerRecord)
+            .where(WorkerRecord.worker_id == WORKER_ID)
+            .values(
+                status="offline",
+                current_task_id=None,
+                last_heartbeat_at=func.current_timestamp(),
+            )
+        )
+        db.commit()
+    logger.info(
+        "Worker stopped.",
+        extra={"event": "worker.stopped", "worker_id": WORKER_ID},
+    )
+
+
+def _clear_worker_task(task_id: str) -> None:
+    _set_local_worker_state("idle", None)
+    try:
+        with SessionLocal() as db:
+            db.execute(
+                update(WorkerRecord)
+                .where(
+                    WorkerRecord.worker_id == WORKER_ID,
+                    WorkerRecord.current_task_id == task_id,
+                )
+                .values(
+                    status="idle",
+                    current_task_id=None,
+                    last_heartbeat_at=func.current_timestamp(),
+                )
+            )
+            db.commit()
+    except SQLAlchemyError:
+        logger.exception(
+            "Could not clear the worker's current task.",
+            extra={
+                "event": "worker.state_update_failed",
+                "worker_id": WORKER_ID,
+                "task_id": task_id,
+            },
+        )
+
+
+def _finish_execution(
+    db: Session,
+    execution_id: int,
+    outcome: str,
+    duration_ms: float,
+    error_category: str | None = None,
+) -> None:
+    db.execute(
+        update(TaskExecution)
+        .where(
+            TaskExecution.execution_id == execution_id,
+            TaskExecution.outcome == "running",
+        )
+        .values(
+            outcome=outcome,
+            finished_at=utc_now_naive(),
+            duration_ms=max(duration_ms, 0.0),
+            error_category=error_category,
+        )
+    )
 
 
 def _record_dead_letter(
@@ -76,11 +283,13 @@ def _enqueue_task_safely(task_id: str, reason: str) -> None:
         enqueue_due_task(task_id)
     except (RedisError, ValueError):
         logger.exception(
-            "[%s] Could not queue %s task %s; the pending task will be "
-            "recovered from the database.",
-            WORKER_ID,
-            reason,
-            task_id,
+            "Could not queue pending task; the database will recover it.",
+            extra={
+                "event": "worker.retry_queue_failed",
+                "worker_id": WORKER_ID,
+                "task_id": task_id,
+                "queue": reason,
+            },
         )
 
 
@@ -122,6 +331,25 @@ def _recover_stale_tasks(now: datetime | None = None) -> None:
                 )
             )
             if result.rowcount == 1:
+                running_executions = db.scalars(
+                    select(TaskExecution).where(
+                        TaskExecution.task_id == task.task_id,
+                        TaskExecution.outcome == "running",
+                    )
+                ).all()
+                for execution in running_executions:
+                    started_at = utc_now_naive(execution.started_at)
+                    duration_ms = (
+                        current_time - started_at
+                    ).total_seconds() * 1000
+                    _finish_execution(
+                        db,
+                        execution.execution_id,
+                        "interrupted",
+                        duration_ms,
+                        "WorkerLeaseExpired",
+                    )
+
                 if next_retry_count <= task.max_retries:
                     recovered_tasks.append(task.task_id)
                 else:
@@ -132,6 +360,17 @@ def _recover_stale_tasks(now: datetime | None = None) -> None:
                         "Worker lease expired before task completion",
                         current_time,
                     )
+                    logger.error(
+                        "Stale task exhausted its retries.",
+                        extra={
+                            "event": "task.retry_exhausted",
+                            "worker_id": WORKER_ID,
+                            "task_id": task.task_id,
+                            "retry_count": next_retry_count,
+                            "max_retries": task.max_retries,
+                            "error_type": "WorkerLeaseExpired",
+                        },
+                    )
 
         db.commit()
     except Exception:
@@ -141,6 +380,14 @@ def _recover_stale_tasks(now: datetime | None = None) -> None:
         db.close()
 
     for task_id in recovered_tasks:
+        logger.warning(
+            "Stale task was returned to the retry queue.",
+            extra={
+                "event": "task.stale_recovered",
+                "worker_id": WORKER_ID,
+                "task_id": task_id,
+            },
+        )
         _enqueue_task_safely(task_id, "recovered")
 
 
@@ -181,6 +428,8 @@ def _next_pending_task_id(now: datetime | None = None) -> str | None:
 def process_task(task_id: str, now: datetime | None = None) -> None:
     db = SessionLocal()
     current_time = utc_now_naive(now)
+    claimed = False
+    execution_id: int | None = None
 
     try:
         claim = db.execute(
@@ -199,39 +448,94 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                 updated_at=func.current_timestamp(),
             )
         )
-        db.commit()
 
         if claim.rowcount != 1:
+            db.commit()
             logger.info(
-                "[%s] Task %s is missing or already claimed; skipping.",
-                WORKER_ID,
-                task_id,
+                "Task was missing, not due, or already claimed; skipping.",
+                extra={
+                    "event": "task.claim_skipped",
+                    "worker_id": WORKER_ID,
+                    "task_id": task_id,
+                },
             )
             return
 
         task = db.get(Task, task_id)
         if task is None:
-            logger.warning("[%s] Claimed task %s disappeared.", WORKER_ID, task_id)
+            db.rollback()
+            logger.warning(
+                "Claimed task disappeared before execution.",
+                extra={
+                    "event": "task.claim_lost",
+                    "worker_id": WORKER_ID,
+                    "task_id": task_id,
+                },
+            )
             return
 
         claimed_retry_count = task.retry_count
+        prior_execution = db.scalar(
+            select(exists().where(TaskExecution.task_id == task_id))
+        )
+        attempt = TaskExecution(
+            task_id=task_id,
+            worker_id=WORKER_ID,
+            started_at=utc_now_naive(),
+            outcome="running",
+            retry_attempt=claimed_retry_count > 0 or bool(prior_execution),
+        )
+        db.add(attempt)
+        db.flush()
+        execution_id = attempt.execution_id
+        _update_worker_record(db, "active", task_id, processed_delta=1)
+        _set_local_worker_state("active", task_id)
+        claimed = True
+        db.commit()
+        if execution_id is None:
+            raise RuntimeError("Task execution record did not receive an ID")
+        attempt_started = time.monotonic()
 
         logger.info(
-            "[%s] Processing task: %s",
-            WORKER_ID,
-            task.name,
+            "Task execution started.",
+            extra={
+                "event": "task.execution_started",
+                "worker_id": WORKER_ID,
+                "task_id": task_id,
+                "priority": task.priority,
+                "retry_count": claimed_retry_count,
+            },
         )
 
         try:
             _execute_task(task)
         except Exception as exc:
+            duration_ms = (time.monotonic() - attempt_started) * 1000
             db.rollback()
             task = db.get(Task, task_id)
             if task is None:
+                _finish_execution(
+                    db,
+                    execution_id,
+                    "failed",
+                    duration_ms,
+                    type(exc).__name__,
+                )
+                _update_worker_record(
+                    db,
+                    "idle",
+                    None,
+                    failed_delta=1,
+                )
+                db.commit()
                 logger.error(
-                    "[%s] Task %s disappeared after processing failed.",
-                    WORKER_ID,
-                    task_id,
+                    "Task was deleted after its execution failed.",
+                    extra={
+                        "event": "task.execution_failed_after_delete",
+                        "worker_id": WORKER_ID,
+                        "task_id": task_id,
+                        "error_type": type(exc).__name__,
+                    },
                 )
                 return
 
@@ -240,14 +544,6 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
 
             if retrying:
                 delay = 2**next_retry_count
-                logger.warning(
-                    "[%s] Task %s failed. Retry %s/%s in %s seconds.",
-                    WORKER_ID,
-                    task_id,
-                    next_retry_count,
-                    task.max_retries,
-                    delay,
-                )
                 time.sleep(delay)
 
             result = db.execute(
@@ -268,17 +564,39 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
 
             if result.rowcount != 1:
                 db.rollback()
+                _finish_execution(
+                    db,
+                    execution_id,
+                    "interrupted",
+                    duration_ms,
+                    "TaskClaimExpired",
+                )
+                db.commit()
                 logger.warning(
-                    "[%s] Task %s claim expired before its failure was saved.",
-                    WORKER_ID,
-                    task_id,
+                    "Task claim expired before its failure could be saved.",
+                    extra={
+                        "event": "task.failure_claim_expired",
+                        "worker_id": WORKER_ID,
+                        "task_id": task_id,
+                    },
                 )
                 return
 
-            if retrying:
-                db.commit()
-                _enqueue_task_safely(task_id, "retry")
-            else:
+            _finish_execution(
+                db,
+                execution_id,
+                "failed",
+                duration_ms,
+                type(exc).__name__,
+            )
+            _update_worker_record(
+                db,
+                "idle",
+                None,
+                failed_delta=1,
+            )
+
+            if not retrying:
                 _record_dead_letter(
                     db,
                     task,
@@ -286,14 +604,38 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                     str(exc),
                     utc_now_naive(),
                 )
-                db.commit()
+
+            db.commit()
+            _set_local_worker_state("idle", None)
+            if retrying:
+                logger.warning(
+                    "Task failed and will be retried.",
+                    extra={
+                        "event": "task.retry_scheduled",
+                        "worker_id": WORKER_ID,
+                        "task_id": task_id,
+                        "retry_count": next_retry_count,
+                        "max_retries": task.max_retries,
+                        "delay_seconds": 2**next_retry_count,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                _enqueue_task_safely(task_id, "retry")
+            else:
                 logger.error(
-                    "[%s] Task %s exhausted all retries.",
-                    WORKER_ID,
-                    task_id,
+                    "Task exhausted all retries and entered the DLQ.",
+                    extra={
+                        "event": "task.retry_exhausted",
+                        "worker_id": WORKER_ID,
+                        "task_id": task_id,
+                        "retry_count": next_retry_count,
+                        "max_retries": task.max_retries,
+                        "error_type": type(exc).__name__,
+                    },
                 )
             return
 
+        duration_ms = (time.monotonic() - attempt_started) * 1000
         result = db.execute(
             update(Task)
             .where(
@@ -306,52 +648,129 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                 updated_at=func.current_timestamp(),
             )
         )
-        db.commit()
 
         if result.rowcount != 1:
+            db.rollback()
+            _finish_execution(
+                db,
+                execution_id,
+                "interrupted",
+                duration_ms,
+                "TaskClaimExpired",
+            )
+            db.commit()
             logger.warning(
-                "[%s] Task %s claim expired before completion was saved.",
-                WORKER_ID,
-                task_id,
+                "Task claim expired before completion could be saved.",
+                extra={
+                    "event": "task.completion_claim_expired",
+                    "worker_id": WORKER_ID,
+                    "task_id": task_id,
+                },
             )
             return
 
+        _finish_execution(
+            db,
+            execution_id,
+            "succeeded",
+            duration_ms,
+        )
+        _update_worker_record(
+            db,
+            "idle",
+            None,
+            completed_delta=1,
+        )
+        db.commit()
+        _set_local_worker_state("idle", None)
         logger.info(
-            "[%s] Task %s completed successfully.",
-            WORKER_ID,
-            task_id,
+            "Task execution completed successfully.",
+            extra={
+                "event": "task.execution_succeeded",
+                "worker_id": WORKER_ID,
+                "task_id": task_id,
+                "duration_ms": round(duration_ms, 3),
+            },
         )
     finally:
         db.close()
+        if claimed:
+            _clear_worker_task(task_id)
 
 
-def start_worker() -> None:
-    logger.info("[%s] Worker started.", WORKER_ID)
+def start_worker(stop_event: threading.Event | None = None) -> None:
+    configure_logging()
+    Base.metadata.create_all(bind=engine)
+    migrate_database(engine)
+    heartbeat_interval = worker_heartbeat_interval()
+    _register_worker()
 
-    while True:
+    worker_stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=_heartbeat_loop,
+        args=(worker_stop_event, heartbeat_interval),
+        name=f"heartbeat-{WORKER_ID}",
+        daemon=True,
+    )
+    logger.info(
+        "Worker started.",
+        extra={
+            "event": "worker.started",
+            "worker_id": WORKER_ID,
+            "process_id": os.getpid(),
+            "host_name": socket.gethostname(),
+        },
+    )
+    heartbeat_thread.start()
+
+    try:
+        while stop_event is None or not stop_event.is_set():
+            try:
+                result = dequeue_task(timeout=5)
+            except RedisError:
+                logger.exception(
+                    "Redis is unavailable; worker will check database state.",
+                    extra={
+                        "event": "worker.redis_unavailable",
+                        "worker_id": WORKER_ID,
+                    },
+                )
+                result = None
+
+            try:
+                _recover_stale_tasks()
+                task_id = _next_pending_task_id()
+                if task_id is not None:
+                    process_task(task_id)
+            except Exception:
+                logger.exception(
+                    "Worker encountered an unexpected processing error.",
+                    extra={
+                        "event": "worker.processing_error",
+                        "worker_id": WORKER_ID,
+                    },
+                )
+
+            if result is None:
+                time.sleep(3)
+    except KeyboardInterrupt:
+        logger.info(
+            "Worker shutdown requested.",
+            extra={"event": "worker.shutdown_requested", "worker_id": WORKER_ID},
+        )
+    finally:
+        worker_stop_event.set()
+        heartbeat_thread.join(timeout=heartbeat_interval + 1)
         try:
-            result = dequeue_task(timeout=5)
-        except RedisError:
+            _mark_worker_stopped()
+        except SQLAlchemyError:
             logger.exception(
-                "[%s] Redis is unavailable; checking the database for work.",
-                WORKER_ID,
+                "Could not mark worker offline during shutdown.",
+                extra={
+                    "event": "worker.shutdown_update_failed",
+                    "worker_id": WORKER_ID,
+                },
             )
-            result = None
-
-        try:
-            _recover_stale_tasks()
-            task_id = _next_pending_task_id()
-            if task_id is not None:
-                # Redis wakes a worker; the database chooses the next due task.
-                process_task(task_id)
-        except Exception:
-            logger.exception(
-                "[%s] Worker encountered a database or processing error.",
-                WORKER_ID,
-            )
-
-        if result is None:
-            time.sleep(3)
 
 
 if __name__ == "__main__":

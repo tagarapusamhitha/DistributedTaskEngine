@@ -71,6 +71,7 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
             index["name"]
             for index in inspect(connection).get_indexes("dead_letter_tasks")
         }
+        monitoring_tables = set(inspect(connection).get_table_names())
         table_sql = connection.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
         ).scalar_one()
@@ -89,7 +90,20 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
     assert idempotency_primary_key["constrained_columns"] == ["idempotency_key"]
     assert dead_letter_primary_key["constrained_columns"] == ["task_id"]
     assert "ix_dead_letter_tasks_resolved_failed_at" in dead_letter_indexes
+    assert {
+        "task_creation_events",
+        "task_executions",
+        "workers",
+    } <= monitoring_tables
     assert tuple(task) == ("Existing task", "pending", "high", 2, 3, None, None)
+    with engine.connect() as connection:
+        creation_event = connection.execute(
+            text(
+                "SELECT task_id FROM task_creation_events WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).scalar_one()
+    assert creation_event == task_id
 
     with engine.begin() as connection:
         connection.execute(
@@ -241,4 +255,78 @@ def test_cancel_status_migration_preserves_scheduled_values(tmp_path: Path) -> N
         ).one()
 
     assert tuple(persisted_times) == (scheduled_at, enqueued_at)
+    engine.dispose()
+
+
+def test_monitoring_migration_adds_redrive_counter_without_losing_dlq_history(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(
+        URL.create("sqlite", database=str(tmp_path / "old-dlq.db"))
+    )
+    task_id = "00000000-0000-0000-0000-000000000004"
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE dead_letter_tasks (
+                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                description VARCHAR(2000),
+                priority VARCHAR(20) NOT NULL,
+                scheduled_at DATETIME,
+                original_created_at DATETIME NOT NULL,
+                max_retries INTEGER NOT NULL,
+                retry_count INTEGER NOT NULL,
+                last_error TEXT NOT NULL,
+                first_failed_at DATETIME NOT NULL,
+                failed_at DATETIME NOT NULL,
+                failure_count INTEGER NOT NULL DEFAULT 1,
+                resolved_at DATETIME
+            )
+            """
+        )
+        connection.execute(
+            text(
+                "INSERT INTO dead_letter_tasks "
+                "(task_id, name, priority, original_created_at, max_retries, "
+                "retry_count, last_error, first_failed_at, failed_at, failure_count) "
+                "VALUES (:task_id, :name, :priority, CURRENT_TIMESTAMP, "
+                "3, 4, :error, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 2)"
+            ),
+            {
+                "task_id": task_id,
+                "name": "Historical DLQ task",
+                "priority": "high",
+                "error": "preserve this history",
+            },
+        )
+
+    migrate_database(engine)
+    migrate_database(engine)
+
+    with engine.connect() as connection:
+        columns = {
+            column["name"]
+            for column in inspect(connection).get_columns("dead_letter_tasks")
+        }
+        task = connection.execute(
+            text(
+                "SELECT task_id, name, priority, retry_count, last_error, "
+                "failure_count, redrive_count FROM dead_letter_tasks "
+                "WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).one()
+
+    assert "redrive_count" in columns
+    assert tuple(task) == (
+        task_id,
+        "Historical DLQ task",
+        "high",
+        4,
+        "preserve this history",
+        2,
+        0,
+    )
     engine.dispose()

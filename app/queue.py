@@ -1,9 +1,12 @@
 
+import os
+
 import redis
 from redis.exceptions import RedisError
 
+from app.config import positive_float_setting
 
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 HIGH_PRIORITY_QUEUE = "distributed_task_queue:high"
 MEDIUM_PRIORITY_QUEUE = "distributed_task_queue:medium"
 LOW_PRIORITY_QUEUE = "distributed_task_queue:low"
@@ -22,8 +25,14 @@ PRIORITY_QUEUE_NAMES = (
 redis_client = redis.Redis.from_url(
     REDIS_URL,
     decode_responses=True,
-    socket_connect_timeout=5,
-    socket_timeout=15,
+    socket_connect_timeout=positive_float_setting(
+        "REDIS_CONNECT_TIMEOUT_SECONDS",
+        5.0,
+    ),
+    socket_timeout=positive_float_setting(
+        "REDIS_SOCKET_TIMEOUT_SECONDS",
+        15.0,
+    ),
 )
 
 

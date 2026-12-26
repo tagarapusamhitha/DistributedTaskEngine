@@ -8,6 +8,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import case, func, literal_column, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.logging_config import configure_logging
 from app.database import SessionLocal
 from app.models import Task
 from app.queue import enqueue_task
@@ -144,9 +145,20 @@ def schedule_due_tasks_once(
                 enqueued_count += 1
         except (RedisError, ValueError):
             logger.exception(
-                "Could not enqueue due task %s; it remains recoverable.",
-                task_id,
+                "Could not enqueue a due task; it remains recoverable.",
+                extra={
+                    "event": "scheduler.enqueue_failed",
+                    "task_id": task_id,
+                },
             )
+    if enqueued_count:
+        logger.info(
+            "Scheduler queued due tasks.",
+            extra={
+                "event": "scheduler.tasks_enqueued",
+                "task_count": enqueued_count,
+            },
+        )
     return enqueued_count
 
 
@@ -169,14 +181,24 @@ def _poll_interval(poll_interval_seconds: float | None) -> float:
 
 
 def start_scheduler(poll_interval_seconds: float | None = None) -> None:
+    configure_logging()
     interval = _poll_interval(poll_interval_seconds)
-    logger.info("Task scheduler started; polling every %s seconds.", interval)
+    logger.info(
+        "Task scheduler started.",
+        extra={
+            "event": "scheduler.started",
+            "delay_seconds": interval,
+        },
+    )
 
     while True:
         try:
             schedule_due_tasks_once()
         except Exception:
-            logger.exception("Scheduler iteration failed; it will retry.")
+            logger.exception(
+                "Scheduler iteration failed; it will retry.",
+                extra={"event": "scheduler.iteration_failed"},
+            )
         time.sleep(interval)
 
 

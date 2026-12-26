@@ -4,12 +4,17 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import DeadLetterTask, IdempotencyRecord, Task
+from app.models import (
+    DeadLetterTask,
+    IdempotencyRecord,
+    Task,
+    TaskCreationEvent,
+)
 from app.schemas import TaskCreate
 
 
@@ -94,6 +99,13 @@ def create_task_idempotently(
     task = Task(task_id=task_id, **task_data.model_dump())
     db.add(task)
     try:
+        db.flush()
+        db.execute(
+            insert(TaskCreationEvent).values(
+                task_id=task.task_id,
+                created_at=task.created_at,
+            )
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -106,6 +118,13 @@ def create_task_idempotently(
 def create_task(db: Session, task_data: TaskCreate) -> Task:
     task = Task(**task_data.model_dump())
     db.add(task)
+    db.flush()
+    db.execute(
+        insert(TaskCreationEvent).values(
+            task_id=task.task_id,
+            created_at=task.created_at,
+        )
+    )
     db.commit()
     db.refresh(task)
     return task
@@ -212,7 +231,10 @@ def retry_dead_letter_task(
             DeadLetterTask.task_id == task_id,
             DeadLetterTask.resolved_at.is_(None),
         )
-        .values(resolved_at=func.current_timestamp())
+        .values(
+            resolved_at=func.current_timestamp(),
+            redrive_count=DeadLetterTask.redrive_count + 1,
+        )
     )
     if dlq_update.rowcount != 1:
         db.rollback()

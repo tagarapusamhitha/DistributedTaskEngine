@@ -83,6 +83,15 @@ def create_task(
             status.HTTP_201_CREATED if is_new_task else status.HTTP_200_OK
         )
 
+    logger.info(
+        "Task creation request completed.",
+        extra={
+            "event": "task.created" if is_new_task else "task.idempotency_replayed",
+            "task_id": created_task.task_id,
+            "priority": created_task.priority,
+        },
+    )
+
     try:
         enqueue_due_task(created_task.task_id, db=db)
     except RedisError as exc:
@@ -119,6 +128,10 @@ def delete_task(task_id: str, db: DbSession) -> Response:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task not found",
         )
+    logger.info(
+        "Task deleted.",
+        extra={"event": "task.deleted", "task_id": task_id},
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -136,6 +149,10 @@ def cancel_task(task_id: str, db: DbSession) -> TaskRead:
             detail="Task cannot be cancelled in its current state",
         )
 
+    logger.info(
+        "Task cancelled.",
+        extra={"event": "task.cancelled", "task_id": task_id},
+    )
     try:
         remove_task_from_queues(task_id)
     except RedisError as exc:
