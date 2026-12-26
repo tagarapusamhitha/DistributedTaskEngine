@@ -5,12 +5,12 @@ from threading import Barrier, Event, Thread
 
 import pytest
 from redis.exceptions import RedisError
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import scheduler
 from app.database import Base
-from app.models import Task
+from app.models import DeadLetterTask, Task
 from app.services import task_service
 from app import worker
 
@@ -60,6 +60,14 @@ def load_task(worker_sessions: sessionmaker[Session], task_id: str) -> Task:
         return task
 
 
+def load_dead_letter_task(
+    worker_sessions: sessionmaker[Session],
+    task_id: str,
+) -> DeadLetterTask | None:
+    with worker_sessions() as db:
+        return db.get(DeadLetterTask, task_id)
+
+
 def test_successful_task_is_completed(
     worker_sessions: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
@@ -73,6 +81,7 @@ def test_successful_task_is_completed(
     assert task.status == "completed"
     assert task.retry_count == 0
     assert task.last_error is None
+    assert load_dead_letter_task(worker_sessions, task_id) is None
 
 
 def test_failed_task_succeeds_after_one_retry(
@@ -106,6 +115,7 @@ def test_failed_task_succeeds_after_one_retry(
     assert after_failure.last_error == "temporary error"
     assert delays == [2]
     assert queued == [(task_id, "high")]
+    assert load_dead_letter_task(worker_sessions, task_id) is None
 
     worker.process_task(task_id)
     after_retry = load_task(worker_sessions, task_id)
@@ -140,6 +150,196 @@ def test_task_fails_after_three_retries(
     assert task.last_error == "Simulated task processing failure"
     assert delays == [2, 4, 8]
     assert queued == [(task_id, "medium")] * 3
+    dead_letter_task = load_dead_letter_task(worker_sessions, task_id)
+    assert dead_letter_task is not None
+    assert dead_letter_task.task_id == task_id
+    assert dead_letter_task.last_error == task.last_error
+    assert dead_letter_task.retry_count == task.retry_count
+    assert dead_letter_task.priority == task.priority
+    assert dead_letter_task.failure_count == 1
+
+
+def test_stale_task_exhaustion_is_recorded_in_dead_letter_queue(
+    worker_sessions: sessionmaker[Session],
+) -> None:
+    task_id = create_task(worker_sessions, "Stale terminal task", max_retries=0)
+    with worker_sessions() as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        task.status = "in_progress"
+        task.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            minutes=10
+        )
+        db.commit()
+
+    worker._recover_stale_tasks()
+
+    task = load_task(worker_sessions, task_id)
+    dead_letter_task = load_dead_letter_task(worker_sessions, task_id)
+    assert task.status == "failed"
+    assert task.retry_count == 1
+    assert dead_letter_task is not None
+    assert dead_letter_task.last_error == (
+        "Worker lease expired before task completion"
+    )
+    assert dead_letter_task.retry_count == 1
+
+
+def test_terminal_failure_and_dead_letter_record_roll_back_together(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = create_task(worker_sessions, "Database failure", max_retries=0)
+    record_dead_letter = worker._record_dead_letter
+    monkeypatch.setattr(
+        worker,
+        "_execute_task",
+        lambda _: (_ for _ in ()).throw(ValueError("permanent failure")),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_record_dead_letter",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("database write failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="database write failed"):
+        worker.process_task(task_id)
+
+    task = load_task(worker_sessions, task_id)
+    assert task.status == "in_progress"
+    assert load_dead_letter_task(worker_sessions, task_id) is None
+    monkeypatch.setattr(worker, "_record_dead_letter", record_dead_letter)
+
+    with worker_sessions() as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        task.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            minutes=10
+        )
+        db.commit()
+    worker._recover_stale_tasks()
+
+    assert load_task(worker_sessions, task_id).status == "failed"
+    assert load_dead_letter_task(worker_sessions, task_id) is not None
+
+
+def test_concurrent_workers_create_one_dead_letter_record(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = create_task(worker_sessions, "Concurrent terminal failure", max_retries=0)
+    started = Event()
+    release = Event()
+    executions = 0
+
+    def fail_after_release(_: Task) -> None:
+        nonlocal executions
+        executions += 1
+        started.set()
+        assert release.wait(timeout=5)
+        raise ValueError("permanent failure")
+
+    monkeypatch.setattr(worker, "_execute_task", fail_after_release)
+    first_worker = Thread(target=worker.process_task, args=(task_id,))
+    first_worker.start()
+    assert started.wait(timeout=5)
+
+    second_worker = Thread(target=worker.process_task, args=(task_id,))
+    second_worker.start()
+    second_worker.join(timeout=5)
+
+    try:
+        assert not second_worker.is_alive()
+        assert executions == 1
+    finally:
+        release.set()
+        first_worker.join(timeout=5)
+
+    assert not first_worker.is_alive()
+    assert load_task(worker_sessions, task_id).status == "failed"
+    assert load_dead_letter_task(worker_sessions, task_id) is not None
+    with worker_sessions() as db:
+        count = db.scalar(
+            select(func.count()).select_from(DeadLetterTask).where(
+                DeadLetterTask.task_id == task_id
+            )
+        )
+    assert count == 1
+
+
+def test_redrive_reuses_dead_letter_record_if_task_fails_again(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = create_task(worker_sessions, "Fail after redrive", max_retries=0)
+    failures = iter(("first terminal error", "second terminal error"))
+
+    def fail_with_next_error(_: Task) -> None:
+        raise ValueError(next(failures))
+
+    monkeypatch.setattr(worker, "_execute_task", fail_with_next_error)
+    worker.process_task(task_id)
+    first_record = load_dead_letter_task(worker_sessions, task_id)
+    assert first_record is not None
+    first_failed_at = first_record.first_failed_at
+
+    with worker_sessions() as db:
+        retry_result = task_service.retry_dead_letter_task(db, task_id)
+    assert retry_result.state == "retried"
+
+    worker.process_task(task_id)
+    latest_record = load_dead_letter_task(worker_sessions, task_id)
+    assert latest_record is not None
+    assert latest_record.last_error == "second terminal error"
+    assert latest_record.failure_count == 2
+    assert latest_record.first_failed_at == first_failed_at
+    assert latest_record.resolved_at is None
+    with worker_sessions() as db:
+        count = db.scalar(
+            select(func.count()).select_from(DeadLetterTask).where(
+                DeadLetterTask.task_id == task_id
+            )
+        )
+    assert count == 1
+
+
+def test_dead_letter_record_survives_database_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "restart.db"
+    first_engine = create_engine(
+        URL.create("sqlite", database=str(database_path)),
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=first_engine)
+    first_sessions = sessionmaker(bind=first_engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(worker, "SessionLocal", first_sessions)
+    with first_sessions() as db:
+        task = Task(name="Persisted DLQ task", max_retries=0)
+        db.add(task)
+        db.commit()
+        task_id = task.task_id
+
+    monkeypatch.setattr(
+        worker,
+        "_execute_task",
+        lambda _: (_ for _ in ()).throw(ValueError("persist this error")),
+    )
+    worker.process_task(task_id)
+    first_engine.dispose()
+
+    second_engine = create_engine(
+        URL.create("sqlite", database=str(database_path)),
+        connect_args={"check_same_thread": False},
+    )
+    second_sessions = sessionmaker(bind=second_engine, autoflush=False, autocommit=False)
+    with second_sessions() as db:
+        dead_letter_task = db.get(DeadLetterTask, task_id)
+        assert dead_letter_task is not None
+        assert dead_letter_task.last_error == "persist this error"
+        assert dead_letter_task.retry_count == 1
+    second_engine.dispose()
 
 
 def test_concurrent_workers_only_claim_task_once(

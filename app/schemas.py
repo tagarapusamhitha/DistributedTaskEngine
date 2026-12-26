@@ -59,3 +59,40 @@ class TaskRead(BaseModel):
         if value.tzinfo is None or value.utcoffset() is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+
+
+class DeadLetterTaskRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    task_id: str
+    name: str
+    description: str | None
+    priority: TaskPriority
+    scheduled_at: datetime | None
+    original_created_at: datetime
+    max_retries: int
+    retry_count: int
+    last_error: str
+    first_failed_at: datetime
+    failed_at: datetime
+    failure_count: int
+    resolved_at: datetime | None
+
+    @field_validator(
+        "scheduled_at",
+        "original_created_at",
+        "first_failed_at",
+        "failed_at",
+        "resolved_at",
+        mode="before",
+    )
+    @classmethod
+    def attach_utc_to_stored_datetime(
+        cls,
+        value: datetime | None,
+    ) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)

@@ -141,6 +141,30 @@ def migrate_database(target_engine: Engine = engine) -> None:
             )
             """
         )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS dead_letter_tasks (
+                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                description VARCHAR(2000),
+                priority VARCHAR(20) NOT NULL,
+                scheduled_at DATETIME,
+                original_created_at DATETIME NOT NULL,
+                max_retries INTEGER NOT NULL,
+                retry_count INTEGER NOT NULL,
+                last_error TEXT NOT NULL,
+                first_failed_at DATETIME NOT NULL,
+                failed_at DATETIME NOT NULL,
+                failure_count INTEGER NOT NULL DEFAULT 1,
+                resolved_at DATETIME
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS "
+            "ix_dead_letter_tasks_resolved_failed_at "
+            "ON dead_letter_tasks (resolved_at, failed_at)"
+        )
 
 
 class Base(DeclarativeBase):

@@ -1,6 +1,8 @@
 from pathlib import Path
 
+import pytest
 from sqlalchemy import URL, create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from app.database import migrate_database
 
@@ -62,6 +64,13 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
         idempotency_primary_key = inspect(connection).get_pk_constraint(
             "idempotency_records"
         )
+        dead_letter_primary_key = inspect(connection).get_pk_constraint(
+            "dead_letter_tasks"
+        )
+        dead_letter_indexes = {
+            index["name"]
+            for index in inspect(connection).get_indexes("dead_letter_tasks")
+        }
         table_sql = connection.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
         ).scalar_one()
@@ -78,6 +87,8 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
     assert "check_task_priority" in table_sql
     assert "ix_tasks_priority" in indexes
     assert idempotency_primary_key["constrained_columns"] == ["idempotency_key"]
+    assert dead_letter_primary_key["constrained_columns"] == ["task_id"]
+    assert "ix_dead_letter_tasks_resolved_failed_at" in dead_letter_indexes
     assert tuple(task) == ("Existing task", "pending", "high", 2, 3, None, None)
 
     with engine.begin() as connection:
@@ -104,6 +115,58 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
             {"key": "preserved-key"},
         ).one()
     assert tuple(preserved_record) == ("preserved-key", "a" * 64, task_id)
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO dead_letter_tasks "
+                "(task_id, name, priority, original_created_at, max_retries, "
+                "retry_count, last_error, first_failed_at, failed_at) "
+                "VALUES (:task_id, :name, :priority, CURRENT_TIMESTAMP, "
+                "3, 4, :error, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {
+                "task_id": task_id,
+                "name": "Existing task",
+                "priority": "high",
+                "error": "final failure",
+            },
+        )
+    migrate_database(engine)
+
+    with engine.connect() as connection:
+        preserved_dead_letter = connection.execute(
+            text(
+                "SELECT task_id, name, priority, retry_count, last_error "
+                "FROM dead_letter_tasks WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).one()
+    assert tuple(preserved_dead_letter) == (
+        task_id,
+        "Existing task",
+        "high",
+        4,
+        "final failure",
+    )
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO dead_letter_tasks "
+                    "(task_id, name, priority, original_created_at, max_retries, "
+                    "retry_count, last_error, first_failed_at, failed_at) "
+                    "VALUES (:task_id, :name, :priority, CURRENT_TIMESTAMP, "
+                    "3, 4, :error, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                ),
+                {
+                    "task_id": task_id,
+                    "name": "Duplicate",
+                    "priority": "high",
+                    "error": "duplicate",
+                },
+            )
 
     with engine.begin() as connection:
         connection.execute(

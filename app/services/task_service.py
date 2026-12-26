@@ -1,6 +1,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import func, select, update
@@ -8,7 +9,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import IdempotencyRecord, Task
+from app.models import DeadLetterTask, IdempotencyRecord, Task
 from app.schemas import TaskCreate
 
 
@@ -17,6 +18,18 @@ class IdempotentTaskResult:
     task: Task | None
     created: bool
     payload_matches: bool
+
+
+@dataclass(frozen=True)
+class DeadLetterRetryResult:
+    task: Task | None
+    state: Literal[
+        "retried",
+        "not_found",
+        "task_missing",
+        "already_resolved",
+        "not_retryable",
+    ]
 
 
 def task_payload_hash(task_data: TaskCreate) -> str:
@@ -132,3 +145,84 @@ def cancel_pending_task(db: Session, task_id: str) -> tuple[Task | None, bool]:
     cancelled = result.rowcount == 1
     db.expire_all()
     return db.get(Task, task_id), cancelled
+
+
+def list_dead_letter_tasks(db: Session) -> list[DeadLetterTask]:
+    statement = select(DeadLetterTask).order_by(
+        DeadLetterTask.failed_at.desc(),
+        DeadLetterTask.task_id,
+    )
+    return list(db.scalars(statement).all())
+
+
+def get_dead_letter_task(
+    db: Session,
+    task_id: str,
+) -> DeadLetterTask | None:
+    return db.get(DeadLetterTask, task_id)
+
+
+def _dead_letter_retry_result(
+    db: Session,
+    task_id: str,
+) -> DeadLetterRetryResult:
+    db.expire_all()
+    dead_letter_task = db.get(DeadLetterTask, task_id)
+    if dead_letter_task is None:
+        return DeadLetterRetryResult(None, "not_found")
+
+    task = db.get(Task, task_id)
+    if task is None:
+        return DeadLetterRetryResult(None, "task_missing")
+    if dead_letter_task.resolved_at is not None:
+        return DeadLetterRetryResult(task, "already_resolved")
+    return DeadLetterRetryResult(task, "not_retryable")
+
+
+def retry_dead_letter_task(
+    db: Session,
+    task_id: str,
+) -> DeadLetterRetryResult:
+    active_dead_letter_task = select(DeadLetterTask.task_id).where(
+        DeadLetterTask.task_id == task_id,
+        DeadLetterTask.resolved_at.is_(None),
+    )
+    task_update = db.execute(
+        update(Task)
+        .where(
+            Task.task_id == task_id,
+            Task.status == "failed",
+            Task.task_id.in_(active_dead_letter_task),
+        )
+        .values(
+            status="pending",
+            retry_count=0,
+            last_error=None,
+            enqueued_at=None,
+            updated_at=func.current_timestamp(),
+        )
+    )
+    if task_update.rowcount != 1:
+        db.rollback()
+        return _dead_letter_retry_result(db, task_id)
+
+    dlq_update = db.execute(
+        update(DeadLetterTask)
+        .where(
+            DeadLetterTask.task_id == task_id,
+            DeadLetterTask.resolved_at.is_(None),
+        )
+        .values(resolved_at=func.current_timestamp())
+    )
+    if dlq_update.rowcount != 1:
+        db.rollback()
+        return _dead_letter_retry_result(db, task_id)
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    db.expire_all()
+    return DeadLetterRetryResult(db.get(Task, task_id), "retried")

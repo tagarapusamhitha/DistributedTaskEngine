@@ -1,24 +1,26 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 from redis.exceptions import RedisError
-from sqlalchemy import create_engine, func, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import URL, create_engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main as main_module, scheduler
 from app.api import tasks as task_api
 from app.database import Base, get_db
 from app.main import app
-from app.models import IdempotencyRecord, Task
+from app.models import DeadLetterTask, IdempotencyRecord, Task
 from app.schemas import TaskCreate
 from app.services.task_service import (
     create_task_idempotently,
     task_payload_hash,
 )
+from app.services import task_service
 
 
 @pytest.fixture
@@ -56,6 +58,53 @@ def client(monkeypatch: pytest.MonkeyPatch):
     finally:
         app.dependency_overrides.clear()
         test_engine.dispose()
+
+
+def seed_dead_letter_task(
+    priority: str = "medium",
+    task_status: str = "failed",
+    idempotency_key: str | None = None,
+) -> str:
+    with Session(main_module.engine) as db:
+        task = Task(
+            name="Failed API task",
+            description="Saved before permanent failure",
+            status=task_status,
+            priority=priority,
+            retry_count=4,
+            max_retries=3,
+            last_error="final worker error",
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+
+        failed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(
+            DeadLetterTask(
+                task_id=task.task_id,
+                name=task.name,
+                description=task.description,
+                priority=task.priority,
+                scheduled_at=task.scheduled_at,
+                original_created_at=task.created_at,
+                max_retries=task.max_retries,
+                retry_count=task.retry_count,
+                last_error=task.last_error or "",
+                first_failed_at=failed_at,
+                failed_at=failed_at,
+            )
+        )
+        if idempotency_key is not None:
+            db.add(
+                IdempotencyRecord(
+                    idempotency_key=idempotency_key,
+                    payload_hash="a" * 64,
+                    task_id=task.task_id,
+                )
+            )
+        db.commit()
+        return task.task_id
 
 
 def test_create_and_get_task(client: TestClient) -> None:
@@ -456,6 +505,177 @@ def test_cancel_pending_task(client: TestClient, monkeypatch: pytest.MonkeyPatch
     assert response.status_code == 200
     assert response.json()["status"] == "cancelled"
     assert removed == [created["task_id"]]
+
+
+def test_dead_letter_list_detail_and_unknown_task(
+    client: TestClient,
+) -> None:
+    task_id = seed_dead_letter_task(priority="high")
+
+    listed = client.get("/dead-letter-tasks")
+    detail = client.get(f"/dead-letter-tasks/{task_id}")
+    missing_detail = client.get("/dead-letter-tasks/unknown")
+    missing_retry = client.post("/dead-letter-tasks/unknown/retry")
+
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1
+    assert listed.json()[0]["task_id"] == task_id
+    assert listed.json()[0]["last_error"] == "final worker error"
+    assert detail.status_code == 200
+    assert detail.json()["task_id"] == task_id
+    assert missing_detail.status_code == 404
+    assert missing_retry.status_code == 404
+
+
+@pytest.mark.parametrize("priority", ["high", "medium", "low"])
+def test_manual_dead_letter_retry_keeps_task_id_and_priority(
+    client: TestClient,
+    priority: str,
+) -> None:
+    task_id = seed_dead_letter_task(
+        priority=priority,
+        idempotency_key="failed-task-key",
+    )
+
+    response = client.post(f"/dead-letter-tasks/{task_id}/retry")
+
+    assert response.status_code == 202
+    assert response.json()["task_id"] == task_id
+    assert response.json()["priority"] == priority
+    assert response.json()["status"] == "pending"
+    assert response.json()["retry_count"] == 0
+    assert response.json()["last_error"] is None
+    with Session(main_module.engine) as db:
+        task = db.get(Task, task_id)
+        dead_letter_task = db.get(DeadLetterTask, task_id)
+        idempotency_record = db.get(IdempotencyRecord, "failed-task-key")
+        assert task is not None
+        assert dead_letter_task is not None
+        assert idempotency_record is not None
+        assert dead_letter_task.resolved_at is not None
+        assert dead_letter_task.retry_count == 4
+        assert idempotency_record.task_id == task_id
+
+
+def test_manual_retry_rejects_cancelled_task(
+    client: TestClient,
+) -> None:
+    task_id = seed_dead_letter_task(task_status="cancelled")
+
+    response = client.post(f"/dead-letter-tasks/{task_id}/retry")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "The task is not in a retryable failed state"
+
+
+def test_deleted_dead_letter_task_keeps_history_but_cannot_be_retried(
+    client: TestClient,
+) -> None:
+    task_id = seed_dead_letter_task(idempotency_key="deleted-failed-task")
+
+    assert client.delete(f"/tasks/{task_id}").status_code == 204
+    detail = client.get(f"/dead-letter-tasks/{task_id}")
+    retry = client.post(f"/dead-letter-tasks/{task_id}/retry")
+
+    assert detail.status_code == 200
+    assert detail.json()["task_id"] == task_id
+    assert retry.status_code == 409
+    with Session(main_module.engine) as db:
+        assert db.get(DeadLetterTask, task_id) is not None
+        assert db.get(IdempotencyRecord, "deleted-failed-task") is not None
+
+
+def test_manual_retry_is_recoverable_when_redis_is_unavailable(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = seed_dead_letter_task(priority="low")
+
+    def fail_enqueue(*_: str) -> None:
+        raise RedisError("Redis is unavailable")
+
+    monkeypatch.setattr(scheduler, "enqueue_task", fail_enqueue)
+    response = client.post(f"/dead-letter-tasks/{task_id}/retry")
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "pending"
+    with Session(main_module.engine) as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        assert task.enqueued_at is None
+        assert db.get(DeadLetterTask, task_id).resolved_at is not None
+
+    queued: list[tuple[str, str]] = []
+    monkeypatch.setattr(scheduler, "enqueue_task", lambda *args: queued.append(args))
+    test_sessions = sessionmaker(bind=main_module.engine, autoflush=False)
+    monkeypatch.setattr(scheduler, "SessionLocal", test_sessions)
+    assert scheduler.schedule_due_tasks_once() == 1
+    assert queued == [(task_id, "low")]
+
+
+def test_concurrent_dead_letter_retries_only_requeue_once(tmp_path: Path) -> None:
+    test_engine = create_engine(
+        URL.create(
+            "sqlite",
+            database=str(tmp_path / "concurrent-dead-letter-retry.db"),
+        ),
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=test_engine)
+    test_sessions = sessionmaker(
+        bind=test_engine,
+        autoflush=False,
+        autocommit=False,
+    )
+    with test_sessions() as db:
+        task = Task(
+            name="Concurrent retry",
+            status="failed",
+            retry_count=4,
+            max_retries=3,
+            last_error="permanent error",
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        task_id = task.task_id
+        failed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(
+            DeadLetterTask(
+                task_id=task_id,
+                name=task.name,
+                description=task.description,
+                priority=task.priority,
+                original_created_at=task.created_at,
+                max_retries=task.max_retries,
+                retry_count=task.retry_count,
+                last_error=task.last_error or "",
+                first_failed_at=failed_at,
+                failed_at=failed_at,
+            )
+        )
+        db.commit()
+
+    barrier = Barrier(8)
+
+    def retry_once() -> str:
+        with test_sessions() as db:
+            barrier.wait()
+            return task_service.retry_dead_letter_task(db, task_id).state
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _: retry_once(), range(8)))
+
+    assert results.count("retried") == 1
+    assert results.count("already_resolved") == 7
+    with test_sessions() as db:
+        task = db.get(Task, task_id)
+        dead_letter_task = db.get(DeadLetterTask, task_id)
+        assert task is not None
+        assert dead_letter_task is not None
+        assert task.status == "pending"
+        assert dead_letter_task.resolved_at is not None
+    test_engine.dispose()
 
 
 def test_cancel_future_scheduled_task(

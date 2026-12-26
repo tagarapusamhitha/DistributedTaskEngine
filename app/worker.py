@@ -6,9 +6,11 @@ from datetime import datetime, timedelta
 
 from redis.exceptions import RedisError
 from sqlalchemy import case, func, literal_column, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Task
+from app.models import DeadLetterTask, Task
 from app.queue import dequeue_task
 from app.scheduler import enqueue_due_task, utc_now_naive
 
@@ -29,6 +31,44 @@ def _execute_task(task: Task) -> None:
         raise ValueError("Simulated task processing failure")
 
     time.sleep(3)
+
+
+def _record_dead_letter(
+    db: Session,
+    task: Task,
+    retry_count: int,
+    last_error: str,
+    failed_at: datetime,
+) -> None:
+    failed_at = utc_now_naive(failed_at)
+    statement = sqlite_insert(DeadLetterTask).values(
+        task_id=task.task_id,
+        name=task.name,
+        description=task.description,
+        priority=task.priority,
+        scheduled_at=task.scheduled_at,
+        original_created_at=task.created_at,
+        max_retries=task.max_retries,
+        retry_count=retry_count,
+        last_error=last_error,
+        first_failed_at=failed_at,
+        failed_at=failed_at,
+        failure_count=1,
+        resolved_at=None,
+    )
+    db.execute(
+        statement.on_conflict_do_update(
+            index_elements=[DeadLetterTask.task_id],
+            set_={
+                "max_retries": statement.excluded.max_retries,
+                "retry_count": statement.excluded.retry_count,
+                "last_error": statement.excluded.last_error,
+                "failed_at": statement.excluded.failed_at,
+                "failure_count": DeadLetterTask.failure_count + 1,
+                "resolved_at": None,
+            },
+        )
+    )
 
 
 def _enqueue_task_safely(task_id: str, reason: str) -> None:
@@ -81,8 +121,17 @@ def _recover_stale_tasks(now: datetime | None = None) -> None:
                     updated_at=func.current_timestamp(),
                 )
             )
-            if result.rowcount == 1 and next_retry_count <= task.max_retries:
-                recovered_tasks.append(task.task_id)
+            if result.rowcount == 1:
+                if next_retry_count <= task.max_retries:
+                    recovered_tasks.append(task.task_id)
+                else:
+                    _record_dead_letter(
+                        db,
+                        task,
+                        next_retry_count,
+                        "Worker lease expired before task completion",
+                        current_time,
+                    )
 
         db.commit()
     except Exception:
@@ -216,9 +265,9 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                     updated_at=func.current_timestamp(),
                 )
             )
-            db.commit()
 
             if result.rowcount != 1:
+                db.rollback()
                 logger.warning(
                     "[%s] Task %s claim expired before its failure was saved.",
                     WORKER_ID,
@@ -227,8 +276,17 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                 return
 
             if retrying:
+                db.commit()
                 _enqueue_task_safely(task_id, "retry")
             else:
+                _record_dead_letter(
+                    db,
+                    task,
+                    next_retry_count,
+                    str(exc),
+                    utc_now_naive(),
+                )
+                db.commit()
                 logger.error(
                     "[%s] Task %s exhausted all retries.",
                     WORKER_ID,
