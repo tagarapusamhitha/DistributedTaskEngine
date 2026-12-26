@@ -84,3 +84,21 @@ class Task(Base):
         server_default=func.current_timestamp(),
         onupdate=func.current_timestamp(),
     )
+
+
+class IdempotencyRecord(Base):
+    """Globally scoped keys; this API does not associate keys with users."""
+
+    __tablename__ = "idempotency_records"
+
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255),
+        primary_key=True,
+    )
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )

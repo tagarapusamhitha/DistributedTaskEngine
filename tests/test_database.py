@@ -59,6 +59,9 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
         indexes = {
             index["name"] for index in inspect(connection).get_indexes("tasks")
         }
+        idempotency_primary_key = inspect(connection).get_pk_constraint(
+            "idempotency_records"
+        )
         table_sql = connection.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
         ).scalar_one()
@@ -74,7 +77,33 @@ def test_sqlite_migration_adds_schedule_fields_without_losing_data(
     assert "cancelled" in table_sql
     assert "check_task_priority" in table_sql
     assert "ix_tasks_priority" in indexes
+    assert idempotency_primary_key["constrained_columns"] == ["idempotency_key"]
     assert tuple(task) == ("Existing task", "pending", "high", 2, 3, None, None)
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO idempotency_records "
+                "(idempotency_key, payload_hash, task_id) "
+                "VALUES (:key, :payload_hash, :task_id)"
+            ),
+            {
+                "key": "preserved-key",
+                "payload_hash": "a" * 64,
+                "task_id": task_id,
+            },
+        )
+    migrate_database(engine)
+
+    with engine.connect() as connection:
+        preserved_record = connection.execute(
+            text(
+                "SELECT idempotency_key, payload_hash, task_id "
+                "FROM idempotency_records WHERE idempotency_key = :key"
+            ),
+            {"key": "preserved-key"},
+        ).one()
+    assert tuple(preserved_record) == ("preserved-key", "a" * 64, task_id)
 
     with engine.begin() as connection:
         connection.execute(

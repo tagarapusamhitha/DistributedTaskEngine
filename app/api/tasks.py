@@ -2,7 +2,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from redis.exceptions import RedisError
 from sqlalchemy.orm import Session
 
@@ -16,11 +16,72 @@ from app.services import task_service
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_db)]
 logger = logging.getLogger(__name__)
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
+
+
+def _normalize_idempotency_key(key: str | None) -> str | None:
+    if key is None:
+        return None
+
+    normalized_key = key.strip()
+    if not normalized_key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Idempotency-Key must not be empty",
+        )
+    if len(normalized_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Idempotency-Key must be at most "
+                f"{MAX_IDEMPOTENCY_KEY_LENGTH} characters"
+            ),
+        )
+    return normalized_key
 
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED)
-def create_task(task: TaskCreate, db: DbSession) -> TaskRead:
-    created_task = task_service.create_task(db, task)
+def create_task(
+    task: TaskCreate,
+    response: Response,
+    db: DbSession,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key"),
+    ] = None,
+) -> TaskRead:
+    normalized_key = _normalize_idempotency_key(idempotency_key)
+
+    if normalized_key is None:
+        created_task = task_service.create_task(db, task)
+        is_new_task = True
+    else:
+        outcome = task_service.create_task_idempotently(
+            db,
+            task,
+            normalized_key,
+            task_service.task_payload_hash(task),
+        )
+        if not outcome.payload_matches:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency-Key was already used with a different payload",
+            )
+        if outcome.task is None:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail=(
+                    "The task for this Idempotency-Key was deleted; "
+                    "use a new key"
+                ),
+            )
+        created_task = outcome.task
+        is_new_task = outcome.created
+
+    if normalized_key is not None:
+        response.status_code = (
+            status.HTTP_201_CREATED if is_new_task else status.HTTP_200_OK
+        )
 
     try:
         enqueue_due_task(created_task.task_id, db=db)

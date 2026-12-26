@@ -117,19 +117,30 @@ def _migrate_cancelled_status(connection: Connection) -> None:
 def migrate_database(target_engine: Engine = engine) -> None:
     with target_engine.begin() as connection:
         inspector = inspect(connection)
-        if not inspector.has_table("tasks"):
-            return
+        if inspector.has_table("tasks"):
+            columns = {
+                column["name"] for column in inspector.get_columns("tasks")
+            }
+            if "scheduled_at" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE tasks ADD COLUMN scheduled_at DATETIME"
+                )
+            if "enqueued_at" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE tasks ADD COLUMN enqueued_at DATETIME"
+                )
+            _migrate_cancelled_status(connection)
 
-        columns = {column["name"] for column in inspector.get_columns("tasks")}
-        if "scheduled_at" not in columns:
-            connection.exec_driver_sql(
-                "ALTER TABLE tasks ADD COLUMN scheduled_at DATETIME"
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS idempotency_records (
+                idempotency_key VARCHAR(255) NOT NULL PRIMARY KEY,
+                payload_hash VARCHAR(64) NOT NULL,
+                task_id VARCHAR(36) NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
-        if "enqueued_at" not in columns:
-            connection.exec_driver_sql(
-                "ALTER TABLE tasks ADD COLUMN enqueued_at DATETIME"
-            )
-        _migrate_cancelled_status(connection)
+            """
+        )
 
 
 class Base(DeclarativeBase):
