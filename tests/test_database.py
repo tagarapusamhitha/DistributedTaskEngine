@@ -1,0 +1,152 @@
+from pathlib import Path
+
+from sqlalchemy import URL, create_engine, inspect, text
+
+from app.database import migrate_database
+
+
+def test_sqlite_migration_adds_schedule_fields_without_losing_data(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(URL.create("sqlite", database=str(tmp_path / "old.db")))
+    task_id = "00000000-0000-0000-0000-000000000001"
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE tasks (
+                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                description VARCHAR(2000),
+                status VARCHAR(20) NOT NULL,
+                priority VARCHAR(20) NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                last_error TEXT,
+                CONSTRAINT check_task_status
+                    CHECK (status IN ('pending', 'in_progress', 'completed', 'failed')),
+                CONSTRAINT check_task_priority
+                    CHECK (priority IN ('low', 'medium', 'high'))
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX ix_tasks_priority ON tasks (priority)"
+        )
+        connection.execute(
+            text(
+                "INSERT INTO tasks "
+                "(task_id, name, status, priority, retry_count, max_retries) "
+                "VALUES (:task_id, :name, :status, :priority, :retry_count, :max_retries)"
+            ),
+            {
+                "task_id": task_id,
+                "name": "Existing task",
+                "status": "pending",
+                "priority": "high",
+                "retry_count": 2,
+                "max_retries": 3,
+            },
+        )
+
+    migrate_database(engine)
+    migrate_database(engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("tasks")}
+        indexes = {
+            index["name"] for index in inspect(connection).get_indexes("tasks")
+        }
+        table_sql = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).scalar_one()
+        task = connection.execute(
+            text(
+                "SELECT name, status, priority, retry_count, max_retries, "
+                "scheduled_at, enqueued_at FROM tasks WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).one()
+
+    assert {"scheduled_at", "enqueued_at"} <= columns
+    assert "cancelled" in table_sql
+    assert "check_task_priority" in table_sql
+    assert "ix_tasks_priority" in indexes
+    assert tuple(task) == ("Existing task", "pending", "high", 2, 3, None, None)
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO tasks (task_id, name, status, priority) "
+                "VALUES (:task_id, :name, :status, :priority)"
+            ),
+            {
+                "task_id": "00000000-0000-0000-0000-000000000002",
+                "name": "Cancelled task",
+                "status": "cancelled",
+                "priority": "low",
+            },
+        )
+
+    engine.dispose()
+
+
+def test_cancel_status_migration_preserves_scheduled_values(tmp_path: Path) -> None:
+    engine = create_engine(URL.create("sqlite", database=str(tmp_path / "scheduled.db")))
+    task_id = "00000000-0000-0000-0000-000000000003"
+    scheduled_at = "2099-01-01 09:00:00.000000"
+    enqueued_at = "2099-01-01 09:00:01.000000"
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE tasks (
+                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                description VARCHAR(2000),
+                status VARCHAR(20) NOT NULL,
+                priority VARCHAR(20) NOT NULL,
+                scheduled_at DATETIME,
+                enqueued_at DATETIME,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                last_error TEXT,
+                CONSTRAINT check_task_status
+                    CHECK (status IN ('pending', 'in_progress', 'completed', 'failed')),
+                CONSTRAINT check_task_priority
+                    CHECK (priority IN ('low', 'medium', 'high'))
+            )
+            """
+        )
+        connection.execute(
+            text(
+                "INSERT INTO tasks "
+                "(task_id, name, status, priority, scheduled_at, enqueued_at) "
+                "VALUES (:task_id, :name, :status, :priority, :scheduled_at, :enqueued_at)"
+            ),
+            {
+                "task_id": task_id,
+                "name": "Scheduled task",
+                "status": "pending",
+                "priority": "medium",
+                "scheduled_at": scheduled_at,
+                "enqueued_at": enqueued_at,
+            },
+        )
+
+    migrate_database(engine)
+
+    with engine.connect() as connection:
+        persisted_times = connection.execute(
+            text(
+                "SELECT scheduled_at, enqueued_at FROM tasks WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).one()
+
+    assert tuple(persisted_times) == (scheduled_at, enqueued_at)
+    engine.dispose()
