@@ -5,10 +5,10 @@ from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import func, insert, select, update
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.database import insert_for_dialect
 from app.models import (
     DeadLetterTask,
     IdempotencyRecord,
@@ -74,7 +74,7 @@ def create_task_idempotently(
     payload_hash: str,
 ) -> IdempotentTaskResult:
     task_id = str(uuid4())
-    record_insert = sqlite_insert(IdempotencyRecord).values(
+    record_insert = insert_for_dialect(db, IdempotencyRecord).values(
         idempotency_key=idempotency_key,
         payload_hash=payload_hash,
         task_id=task_id,

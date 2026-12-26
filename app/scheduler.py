@@ -1,17 +1,18 @@
 import logging
 import math
-import os
-import time
-from datetime import datetime, timezone
+import signal
+import threading
+from datetime import datetime, timedelta, timezone
 
 from redis.exceptions import RedisError
 from sqlalchemy import case, func, literal_column, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.logging_config import configure_logging
+from app.config import get_settings, settings
 from app.database import SessionLocal
+from app.logging_config import configure_logging
 from app.models import Task
-from app.queue import enqueue_task
+from app.queue import close_redis_client, enqueue_task
 
 
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
@@ -41,8 +42,13 @@ def _priority_order():
     )
 
 
-def _fifo_order():
-    return func.coalesce(Task.scheduled_at, Task.created_at), literal_column("rowid")
+def _fifo_order(db: Session):
+    insertion_order = (
+        literal_column("rowid")
+        if db.get_bind().dialect.name == "sqlite"
+        else Task.task_id
+    )
+    return func.coalesce(Task.scheduled_at, Task.created_at), insertion_order
 
 
 def enqueue_due_task(
@@ -53,6 +59,9 @@ def enqueue_due_task(
     session = db if db is not None else SessionLocal()
     owns_session = db is None
     queue_claim_time = utc_now_naive(now)
+    stale_before = queue_claim_time - timedelta(
+        seconds=settings.enqueued_task_stale_timeout_seconds
+    )
 
     try:
         claim = session.execute(
@@ -60,7 +69,10 @@ def enqueue_due_task(
             .where(
                 Task.task_id == task_id,
                 Task.status == "pending",
-                Task.enqueued_at.is_(None),
+                or_(
+                    Task.enqueued_at.is_(None),
+                    Task.enqueued_at < stale_before,
+                ),
                 _due_condition(queue_claim_time),
             )
             .values(
@@ -124,15 +136,21 @@ def schedule_due_tasks_once(
 
     current_time = utc_now_naive(now)
     db = SessionLocal()
+    stale_before = current_time - timedelta(
+        seconds=settings.enqueued_task_stale_timeout_seconds
+    )
     try:
         task_ids = db.scalars(
             select(Task.task_id)
             .where(
                 Task.status == "pending",
-                Task.enqueued_at.is_(None),
+                or_(
+                    Task.enqueued_at.is_(None),
+                    Task.enqueued_at < stale_before,
+                ),
                 _due_condition(current_time),
             )
-            .order_by(_priority_order(), *_fifo_order())
+            .order_by(_priority_order(), *_fifo_order(db))
             .limit(batch_size)
         ).all()
     finally:
@@ -164,25 +182,20 @@ def schedule_due_tasks_once(
 
 def _poll_interval(poll_interval_seconds: float | None) -> float:
     if poll_interval_seconds is None:
-        raw_value = os.getenv(
-            SCHEDULER_POLL_INTERVAL_ENV,
-            str(DEFAULT_POLL_INTERVAL_SECONDS),
-        )
-        try:
-            poll_interval_seconds = float(raw_value)
-        except ValueError as exc:
-            raise ValueError(
-                f"{SCHEDULER_POLL_INTERVAL_ENV} must be a positive number"
-            ) from exc
+        poll_interval_seconds = get_settings().scheduler_poll_interval_seconds
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
         raise ValueError("poll_interval_seconds must be a positive finite number")
     return poll_interval_seconds
 
 
-def start_scheduler(poll_interval_seconds: float | None = None) -> None:
+def start_scheduler(
+    poll_interval_seconds: float | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
     configure_logging()
     interval = _poll_interval(poll_interval_seconds)
+    scheduler_stop_event = stop_event or threading.Event()
     logger.info(
         "Task scheduler started.",
         extra={
@@ -191,16 +204,39 @@ def start_scheduler(poll_interval_seconds: float | None = None) -> None:
         },
     )
 
-    while True:
-        try:
-            schedule_due_tasks_once()
-        except Exception:
-            logger.exception(
-                "Scheduler iteration failed; it will retry.",
-                extra={"event": "scheduler.iteration_failed"},
-            )
-        time.sleep(interval)
+    try:
+        while not scheduler_stop_event.is_set():
+            try:
+                schedule_due_tasks_once(batch_size=settings.scheduler_batch_size)
+            except Exception:
+                logger.exception(
+                    "Scheduler iteration failed; it will retry.",
+                    extra={"event": "scheduler.iteration_failed"},
+                )
+            scheduler_stop_event.wait(interval)
+    finally:
+        close_redis_client()
+
+
+def main() -> None:
+    stop_event = threading.Event()
+    original_handlers = {}
+
+    def request_shutdown(signum, _frame) -> None:
+        logger.info(
+            "Scheduler shutdown requested.",
+            extra={"event": "scheduler.shutdown_requested", "signal": signum},
+        )
+        stop_event.set()
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        original_handlers[signum] = signal.signal(signum, request_shutdown)
+    try:
+        start_scheduler(stop_event=stop_event)
+    finally:
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":
-    start_scheduler()
+    main()

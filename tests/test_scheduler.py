@@ -211,6 +211,32 @@ def test_redis_failure_releases_task_for_a_later_scheduler_poll(
     assert queued == [(task_id, "medium")]
 
 
+def test_scheduler_reclaims_an_expired_enqueue_reservation(
+    scheduler_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    task_id = create_task(scheduler_sessions, "Expired reservation", scheduled_at=now)
+    with scheduler_sessions() as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        task.enqueued_at = now - timedelta(minutes=5)
+        db.commit()
+
+    queued: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        scheduler,
+        "enqueue_task",
+        lambda task_id, priority: queued.append((task_id, priority)),
+    )
+
+    assert scheduler.schedule_due_tasks_once(now=now) == 1
+    assert queued == [(task_id, "medium")]
+    assert load_task(scheduler_sessions, task_id).enqueued_at == now.replace(
+        tzinfo=None
+    )
+
+
 def test_due_scheduled_task_flows_through_priority_queue_to_worker(
     scheduler_sessions: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,

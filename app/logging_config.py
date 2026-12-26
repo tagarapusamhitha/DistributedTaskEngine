@@ -22,6 +22,7 @@ _CONTEXT_FIELDS = (
     "queue",
     "process_id",
     "host_name",
+    "signal",
 )
 
 

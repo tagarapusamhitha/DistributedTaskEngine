@@ -1,7 +1,5 @@
-@import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap");
-
 :root {
-  font-family: "DM Sans", "Segoe UI", sans-serif;
+  font-family: "Segoe UI", "Helvetica Neue", sans-serif;
   color: #172338;
   background: #f5f7fb;
   font-synthesis: none;
@@ -48,7 +46,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .page-heading { align-items: flex-end; display: flex; justify-content: space-between; margin-bottom: 25px; }
 .eyebrow { color: #77859a; font-size: 9px; font-weight: 700; letter-spacing: 1.45px; margin: 0 0 7px; }
 h1, h2, p { margin-top: 0; }
-h1 { color: #172338; font-family: Manrope, sans-serif; font-size: 25px; letter-spacing: -.75px; line-height: 1.2; margin-bottom: 7px; }
+h1 { color: #172338; font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 25px; letter-spacing: -.75px; line-height: 1.2; margin-bottom: 7px; }
 .page-description { color: #7a879a; font-size: 12px; margin: 0; }
 .heading-actions { display: flex; gap: 8px; }
 .button { align-items: center; border: 1px solid transparent; border-radius: 7px; display: inline-flex; font-size: 11px; font-weight: 600; gap: 8px; justify-content: center; min-height: 35px; padding: 0 13px; transition: background .15s, border-color .15s; }
@@ -74,14 +72,14 @@ h1 { color: #172338; font-family: Manrope, sans-serif; font-size: 25px; letter-s
 .tone-red .metric-icon { background: #fff0f1; color: #cc535b; }
 .tone-violet .metric-icon { background: #f3efff; color: #805bd1; }
 .tone-slate .metric-icon { background: #f0f2f6; color: #758197; }
-.metric-value { color: #172338; display: block; font-family: Manrope, sans-serif; font-size: 25px; letter-spacing: -.8px; line-height: 1.2; margin-top: 11px; }
+.metric-value { color: #172338; display: block; font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 25px; letter-spacing: -.8px; line-height: 1.2; margin-top: 11px; }
 .metric-note { color: #98a2b2; display: block; font-size: 9px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .content-grid { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 17px; }
 .overview-grid { grid-template-columns: 1.15fr .85fr; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 17px; min-width: 0; padding: 19px; }
 .content-grid .panel { margin-bottom: 0; }
 .panel-heading { align-items: flex-start; display: flex; justify-content: space-between; margin-bottom: 15px; }
-.panel-heading h2 { color: #27344a; font-family: Manrope, sans-serif; font-size: 13px; letter-spacing: -.15px; margin: 0 0 4px; }
+.panel-heading h2 { color: #27344a; font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 13px; letter-spacing: -.15px; margin: 0 0 4px; }
 .panel-heading p { color: #96a0b0; font-size: 10px; margin: 0; }
 .text-button { align-items: center; background: none; border: 0; color: #4a68d7; display: flex; font-size: 10px; font-weight: 600; gap: 2px; padding: 3px; }
 .health-summary { display: grid; }
@@ -146,7 +144,7 @@ tbody tr:hover { background: #fcfdff; }
 .queue-card-top { align-items: center; color: #6d7a8f; display: flex; font-size: 10px; gap: 8px; }
 .queue-dot { background: #5c7be9; border-radius: 50%; height: 7px; width: 7px; }
 .queue-high .queue-dot { background: #df6870; }.queue-low .queue-dot { background: #43b98a; }
-.queue-card > strong { color: #26354d; display: block; font-family: Manrope, sans-serif; font-size: 28px; letter-spacing: -1px; margin: 16px 0 2px; }
+.queue-card > strong { color: #26354d; display: block; font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 28px; letter-spacing: -1px; margin: 16px 0 2px; }
 .queue-card > span { color: #9aa4b3; font-size: 9px; }
 .queue-meter { background: #edf0f5; border-radius: 4px; height: 5px; margin-top: 18px; overflow: hidden; }
 .queue-meter i { background: #6280ef; border-radius: inherit; display: block; height: 100%; }
@@ -155,7 +153,7 @@ tbody tr:hover { background: #fcfdff; }
 .modal-backdrop { align-items: center; background: rgba(15, 25, 42, .48); display: flex; inset: 0; justify-content: center; overflow-y: auto; padding: 22px; position: fixed; z-index: 50; }
 .dialog-card { background: white; border: 1px solid #e8edf4; border-radius: 12px; box-shadow: 0 18px 70px rgba(22, 38, 63, .2); max-height: calc(100vh - 44px); max-width: 610px; overflow-y: auto; padding: 24px; width: 100%; }
 .dialog-heading { align-items: flex-start; display: flex; justify-content: space-between; margin-bottom: 22px; }
-.dialog-heading h2 { color: #1d2b41; font-family: Manrope, sans-serif; font-size: 18px; letter-spacing: -.4px; margin: 0; overflow-wrap: anywhere; }
+.dialog-heading h2 { color: #1d2b41; font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 18px; letter-spacing: -.4px; margin: 0; overflow-wrap: anywhere; }
 .form-grid { display: grid; gap: 14px; grid-template-columns: 1fr 1fr; }
 .form-grid label { color: #58667b; display: grid; font-size: 10px; font-weight: 600; gap: 6px; }
 .form-grid label input, .form-grid label select, .form-grid label textarea { font-size: 11px; font-weight: 400; width: 100%; }

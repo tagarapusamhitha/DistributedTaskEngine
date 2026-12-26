@@ -1,12 +1,10 @@
 
-import os
-
 import redis
 from redis.exceptions import RedisError
 
-from app.config import positive_float_setting
+from app.config import settings
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+REDIS_URL = settings.redis_url
 HIGH_PRIORITY_QUEUE = "distributed_task_queue:high"
 MEDIUM_PRIORITY_QUEUE = "distributed_task_queue:medium"
 LOW_PRIORITY_QUEUE = "distributed_task_queue:low"
@@ -25,15 +23,19 @@ PRIORITY_QUEUE_NAMES = (
 redis_client = redis.Redis.from_url(
     REDIS_URL,
     decode_responses=True,
-    socket_connect_timeout=positive_float_setting(
-        "REDIS_CONNECT_TIMEOUT_SECONDS",
-        5.0,
-    ),
-    socket_timeout=positive_float_setting(
-        "REDIS_SOCKET_TIMEOUT_SECONDS",
-        15.0,
-    ),
+    socket_connect_timeout=settings.redis_connect_timeout_seconds,
+    socket_timeout=settings.redis_socket_timeout_seconds,
+    health_check_interval=settings.redis_health_check_interval_seconds,
+    max_connections=settings.redis_max_connections,
+    retry_on_timeout=True,
+    socket_keepalive=True,
 )
+
+
+def close_redis_client() -> None:
+    close_client = getattr(redis_client, "close", None)
+    if close_client is not None:
+        close_client()
 
 
 def enqueue_task(task_id: str, priority: str) -> None:

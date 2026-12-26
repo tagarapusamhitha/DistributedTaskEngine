@@ -123,6 +123,8 @@ def test_health_liveness_and_readiness(monitoring_env) -> None:
 
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
     assert live.status_code == 200
     assert live.json() == {"status": "alive"}
     assert ready.status_code == 200

@@ -2,31 +2,32 @@
 import logging
 import os
 import platform
+import signal
 import socket
 import threading
 import time
+import math
 from datetime import datetime, timedelta
 from uuid import uuid4
 
 from redis.exceptions import RedisError
 from sqlalchemy import case, exists, func, literal_column, or_, select, update
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import worker_heartbeat_interval
-from app.database import Base, SessionLocal, engine, migrate_database
+from app.config import settings, worker_heartbeat_interval
+from app.database import SessionLocal, engine, insert_for_dialect
 from app.logging_config import configure_logging
 from app.models import DeadLetterTask, Task, TaskExecution, WorkerRecord
-from app.queue import dequeue_task
+from app.queue import close_redis_client, dequeue_task
 from app.scheduler import enqueue_due_task, utc_now_naive
 
 
-WORKER_ID = os.getenv("WORKER_ID") or (
+WORKER_ID = settings.worker_id or (
     f"{socket.gethostname()}-{os.getpid()}-{uuid4().hex[:8]}"
 )
-WORKER_VERSION = os.getenv("WORKER_VERSION") or platform.python_version()
-STALE_TASK_TIMEOUT_SECONDS = 300
+WORKER_VERSION = settings.worker_version or platform.python_version()
+STALE_TASK_TIMEOUT_SECONDS = settings.worker_stale_task_timeout_seconds
 logger = logging.getLogger(__name__)
 _worker_state_lock = threading.Lock()
 _worker_status = "idle"
@@ -37,7 +38,7 @@ def _execute_task(task: Task) -> None:
     if task.name == "FAIL_TEST":
         raise ValueError("Simulated task processing failure")
 
-    time.sleep(3)
+    time.sleep(settings.task_processing_delay_seconds)
 
 
 def _set_local_worker_state(status: str, task_id: str | None) -> None:
@@ -54,20 +55,20 @@ def _local_worker_state() -> tuple[str, str | None]:
 
 def _register_worker() -> None:
     now = utc_now_naive()
-    statement = sqlite_insert(WorkerRecord).values(
-        worker_id=WORKER_ID,
-        host_name=socket.gethostname(),
-        process_id=os.getpid(),
-        worker_version=WORKER_VERSION,
-        status="idle",
-        started_at=now,
-        last_heartbeat_at=now,
-        current_task_id=None,
-        completed_task_count=0,
-        failed_task_count=0,
-        total_processed_task_count=0,
-    )
     with SessionLocal() as db:
+        statement = insert_for_dialect(db, WorkerRecord).values(
+            worker_id=WORKER_ID,
+            host_name=socket.gethostname(),
+            process_id=os.getpid(),
+            worker_version=WORKER_VERSION,
+            status="idle",
+            started_at=now,
+            last_heartbeat_at=now,
+            current_task_id=None,
+            completed_task_count=0,
+            failed_task_count=0,
+            total_processed_task_count=0,
+        )
         db.execute(
             statement.on_conflict_do_update(
                 index_elements=[WorkerRecord.worker_id],
@@ -240,6 +241,12 @@ def _finish_execution(
     )
 
 
+def _insertion_order(db: Session):
+    if db.get_bind().dialect.name == "sqlite":
+        return literal_column("rowid")
+    return Task.task_id
+
+
 def _record_dead_letter(
     db: Session,
     task: Task,
@@ -248,7 +255,7 @@ def _record_dead_letter(
     failed_at: datetime,
 ) -> None:
     failed_at = utc_now_naive(failed_at)
-    statement = sqlite_insert(DeadLetterTask).values(
+    statement = insert_for_dialect(db, DeadLetterTask).values(
         task_id=task.task_id,
         name=task.name,
         description=task.description,
@@ -306,7 +313,7 @@ def _recover_stale_tasks(now: datetime | None = None) -> None:
             select(Task).where(
                 Task.status == "in_progress",
                 Task.updated_at < stale_before,
-            ).order_by(Task.updated_at, literal_column("rowid"))
+            ).order_by(Task.updated_at, _insertion_order(db))
         ).all()
 
         for task in stale_tasks:
@@ -417,7 +424,7 @@ def _next_pending_task_id(now: datetime | None = None) -> str | None:
                     Task.scheduled_at,
                     Task.created_at,
                 ),
-                literal_column("rowid"),
+                _insertion_order(db),
             )
             .limit(1)
         )
@@ -425,7 +432,13 @@ def _next_pending_task_id(now: datetime | None = None) -> str | None:
         db.close()
 
 
-def process_task(task_id: str, now: datetime | None = None) -> None:
+def process_task(
+    task_id: str,
+    now: datetime | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
+    if stop_event is not None and stop_event.is_set():
+        return
     db = SessionLocal()
     current_time = utc_now_naive(now)
     claimed = False
@@ -544,7 +557,10 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
 
             if retrying:
                 delay = 2**next_retry_count
-                time.sleep(delay)
+                if stop_event is not None:
+                    stop_event.wait(delay)
+                else:
+                    time.sleep(delay)
 
             result = db.execute(
                 update(Task)
@@ -620,7 +636,8 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
                         "error_type": type(exc).__name__,
                     },
                 )
-                _enqueue_task_safely(task_id, "retry")
+                if stop_event is None or not stop_event.is_set():
+                    _enqueue_task_safely(task_id, "retry")
             else:
                 logger.error(
                     "Task exhausted all retries and entered the DLQ.",
@@ -698,10 +715,22 @@ def process_task(task_id: str, now: datetime | None = None) -> None:
             _clear_worker_task(task_id)
 
 
+def _release_queue_reservation(task_id: str) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            update(Task)
+            .where(
+                Task.task_id == task_id,
+                Task.status == "pending",
+            )
+            .values(enqueued_at=None)
+        )
+        db.commit()
+
+
 def start_worker(stop_event: threading.Event | None = None) -> None:
     configure_logging()
-    Base.metadata.create_all(bind=engine)
-    migrate_database(engine)
+    requested_stop = stop_event or threading.Event()
     heartbeat_interval = worker_heartbeat_interval()
     _register_worker()
 
@@ -724,9 +753,10 @@ def start_worker(stop_event: threading.Event | None = None) -> None:
     heartbeat_thread.start()
 
     try:
-        while stop_event is None or not stop_event.is_set():
+        while not requested_stop.is_set():
             try:
-                result = dequeue_task(timeout=5)
+                timeout = max(1, math.ceil(settings.worker_poll_interval_seconds))
+                result = dequeue_task(timeout=timeout)
             except RedisError:
                 logger.exception(
                     "Redis is unavailable; worker will check database state.",
@@ -737,11 +767,20 @@ def start_worker(stop_event: threading.Event | None = None) -> None:
                 )
                 result = None
 
+            if requested_stop.is_set():
+                if result is not None:
+                    _release_queue_reservation(result[1])
+                break
+
             try:
                 _recover_stale_tasks()
+                if requested_stop.is_set():
+                    if result is not None:
+                        _release_queue_reservation(result[1])
+                    break
                 task_id = _next_pending_task_id()
-                if task_id is not None:
-                    process_task(task_id)
+                if task_id is not None and not requested_stop.is_set():
+                    process_task(task_id, stop_event=requested_stop)
             except Exception:
                 logger.exception(
                     "Worker encountered an unexpected processing error.",
@@ -751,27 +790,62 @@ def start_worker(stop_event: threading.Event | None = None) -> None:
                     },
                 )
 
-            if result is None:
-                time.sleep(3)
+            if result is None and not requested_stop.is_set():
+                requested_stop.wait(settings.worker_poll_interval_seconds)
     except KeyboardInterrupt:
+        requested_stop.set()
         logger.info(
             "Worker shutdown requested.",
             extra={"event": "worker.shutdown_requested", "worker_id": WORKER_ID},
         )
     finally:
         worker_stop_event.set()
-        heartbeat_thread.join(timeout=heartbeat_interval + 1)
-        try:
-            _mark_worker_stopped()
-        except SQLAlchemyError:
-            logger.exception(
-                "Could not mark worker offline during shutdown.",
+        heartbeat_thread.join(timeout=settings.worker_shutdown_grace_seconds)
+        if heartbeat_thread.is_alive():
+            logger.error(
+                "Heartbeat thread did not stop before the shutdown deadline.",
                 extra={
-                    "event": "worker.shutdown_update_failed",
+                    "event": "worker.heartbeat_shutdown_timeout",
                     "worker_id": WORKER_ID,
                 },
             )
+        else:
+            try:
+                _mark_worker_stopped()
+            except SQLAlchemyError:
+                logger.exception(
+                    "Could not mark worker offline during shutdown.",
+                    extra={
+                        "event": "worker.shutdown_update_failed",
+                        "worker_id": WORKER_ID,
+                    },
+                )
+        close_redis_client()
+
+
+def main() -> None:
+    stop_event = threading.Event()
+    original_handlers = {}
+
+    def request_shutdown(signum, _frame) -> None:
+        logger.info(
+            "Worker shutdown requested.",
+            extra={
+                "event": "worker.shutdown_requested",
+                "worker_id": WORKER_ID,
+                "signal": signum,
+            },
+        )
+        stop_event.set()
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        original_handlers[signum] = signal.signal(signum, request_shutdown)
+    try:
+        start_worker(stop_event)
+    finally:
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":
-    start_worker()
+    main()

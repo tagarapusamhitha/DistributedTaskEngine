@@ -46,7 +46,7 @@ one terminal:
 
 ```powershell
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
-.\venv\Scripts\python.exe -m uvicorn app.main:app --reload
+.\venv\Scripts\python.exe -m app.server --reload
 ```
 
 In another terminal:
@@ -64,6 +64,13 @@ FastAPI uses its existing `/tasks`, `/dead-letter-tasks`, and `/monitoring`
 routes. Creation sends `Idempotency-Key` only when supplied; scheduling uses
 the timezone-aware `scheduled_at` field. The UI does not create its own
 monitoring, worker, queue, execution, or dead-letter endpoints.
+
+The production frontend image uses unprivileged Nginx on port 8080 and proxies
+the existing API route prefixes to the Compose `api` service. When
+`VITE_API_BASE_URL` is set at image build time, its origin is added to the
+frontend Content Security Policy; configure the matching exact origin in
+`CORS_ALLOWED_ORIGINS` if the API is served cross-origin. The default Compose
+configuration is same-origin and does not require CORS.
 
 ## Verification commands
 

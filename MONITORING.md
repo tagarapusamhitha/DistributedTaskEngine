@@ -9,7 +9,8 @@ truth for the priority queues; inspection does not consume queue items.
 
 - `task_creation_events` keeps one creation record per task ID, including tasks
   later deleted. On its first migration it is backfilled from tasks still in
-  SQLite. Tasks deleted before this migration cannot be reconstructed.
+  the configured database. Tasks deleted before this migration cannot be
+  reconstructed.
 - `task_executions` records each claimed execution attempt, its worker, start
   and finish times, duration, outcome, and a safe exception category. A worker
   crash is not inferred from a missing heartbeat: the existing stale-task
@@ -77,7 +78,7 @@ completed nor counted as failed executions.
 - `most_recent_failure_at` is the latest finished failed/interrupted execution
   or DLQ failure timestamp.
 - Queue depths are Redis list lengths. Scheduled pending tasks are a separate
-  SQLite count of pending tasks whose scheduled time is still in the future;
+  database count of pending tasks whose scheduled time is still in the future;
   they are not included in Redis queue depths.
 
 Execution history is additive and unbounded. It is indexed and queried with
@@ -106,7 +107,7 @@ Liveness only; returns HTTP 200 while the API process can answer.
 
 ### `GET /health/ready`
 
-Checks both SQLite and Redis. Returns HTTP 200 only when both are available;
+Checks the configured SQL database and Redis. Returns HTTP 200 only when both are available;
 otherwise returns HTTP 503 with each dependency status.
 
 ```json
@@ -120,7 +121,7 @@ otherwise returns HTTP 503 with each dependency status.
 
 ### `GET /monitoring/overview`
 
-Consolidated snapshot. If SQLite is unavailable, database-derived sections are
+Consolidated snapshot. If the database is unavailable, database-derived sections are
 `null`; if Redis is unavailable, queue depths are `null` and the response is
 degraded rather than raising an API error.
 
@@ -273,15 +274,31 @@ The default Redis URL retains the existing Windows setup. For WSL or a remote
 Redis instance, set `REDIS_URL` to the reachable host and port for that
 environment; never assume that `localhost` refers to the same network namespace.
 
+The central validated settings also include `APP_ENV`, `DATABASE_URL`,
+`DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW`,
+`DATABASE_POOL_TIMEOUT_SECONDS`, `DATABASE_POOL_RECYCLE_SECONDS`,
+`SQLITE_BUSY_TIMEOUT_MS`, `REDIS_SOCKET_TIMEOUT_SECONDS`,
+`REDIS_HEALTH_CHECK_INTERVAL_SECONDS`, `REDIS_MAX_CONNECTIONS`,
+`WORKER_STALE_TASK_TIMEOUT_SECONDS`, `WORKER_POLL_INTERVAL_SECONDS`,
+`WORKER_SHUTDOWN_GRACE_SECONDS`, `SCHEDULER_BATCH_SIZE`,
+`ENQUEUED_TASK_STALE_TIMEOUT_SECONDS`, `API_HOST`, `API_PORT`, `API_WORKERS`,
+`CORS_ALLOWED_ORIGINS`, `API_DOCS_ENABLED`, and `AUTO_MIGRATE`. Defaults and
+deployment-specific variables are listed in [README.md](./README.md).
+
+SQLite remains the default for local development and tests. Production settings
+require PostgreSQL and Redis. The Compose migration service runs Alembic once
+before the API, worker, and scheduler services; workers do not initialize or
+migrate the database. Back up the database before applying schema changes.
+
 ## Limitations
 
 - The last successful queue inspection is in-memory per API process; it resets
   after restart.
 - Worker registrations are retained and can grow over time. Offline status is
   computed from the heartbeat age, not by deleting records.
-- SQLite execution history is append-only; no retention/compaction policy is
+- Database execution history is append-only; no retention/compaction policy is
   introduced in this phase.
 - Historical task creations from before the first monitoring migration can
   only be backfilled for task rows that still exist at migration time.
-- Health readiness requires both SQLite and Redis, while `/health` and
+- Health readiness requires both the database and Redis, while `/health` and
   `/health/live` intentionally remain available to report process liveness.

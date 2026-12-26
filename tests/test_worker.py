@@ -165,6 +165,36 @@ def test_worker_shutdown_marks_registry_record_offline(
     assert record.current_task_id is None
 
 
+def test_worker_shutdown_does_not_claim_a_dequeued_task(
+    worker_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = create_task(worker_sessions, "Pending at shutdown")
+    stop_event = Event()
+    processed: list[str] = []
+    monkeypatch.setattr(worker, "WORKER_ID", "shutdown-before-claim")
+
+    def dequeue_then_stop(timeout: int):
+        assert timeout > 0
+        with worker_sessions() as db:
+            task = db.get(Task, task_id)
+            assert task is not None
+            task.enqueued_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+        stop_event.set()
+        return "distributed_task_queue:medium", task_id
+
+    monkeypatch.setattr(worker, "dequeue_task", dequeue_then_stop)
+    monkeypatch.setattr(worker, "_execute_task", lambda task: processed.append(task.task_id))
+
+    worker.start_worker(stop_event)
+
+    task = load_task(worker_sessions, task_id)
+    assert task.status == "pending"
+    assert task.enqueued_at is None
+    assert processed == []
+
+
 def test_failed_task_succeeds_after_one_retry(
     worker_sessions: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,

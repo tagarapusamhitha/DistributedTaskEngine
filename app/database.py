@@ -1,20 +1,75 @@
 from collections.abc import Generator
-from pathlib import Path
 import re
 
-from sqlalchemy import Engine, URL, create_engine, inspect
-from sqlalchemy.engine import Connection
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, event, exists, inspect, insert, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.config import ROOT_DIR, settings
 
-DATABASE_PATH = Path(__file__).resolve().parent.parent / "tasks.db"
-DATABASE_URL = URL.create("sqlite", database=str(DATABASE_PATH))
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False},
-)
+DATABASE_PATH = ROOT_DIR / "tasks.db"
+DATABASE_URL = make_url(settings.database_url)
+engine_options: dict[str, object] = {
+    "pool_pre_ping": True,
+    "pool_timeout": settings.database_pool_timeout_seconds,
+    "pool_recycle": settings.database_pool_recycle_seconds,
+}
+if DATABASE_URL.get_backend_name() == "sqlite":
+    engine_options["connect_args"] = {
+        "check_same_thread": False,
+        "timeout": settings.sqlite_busy_timeout_ms / 1000,
+    }
+    if DATABASE_URL.database in (None, "", ":memory:"):
+        from sqlalchemy.pool import StaticPool
+
+        engine_options["poolclass"] = StaticPool
+else:
+    engine_options["pool_size"] = settings.database_pool_size
+    engine_options["max_overflow"] = settings.database_max_overflow
+
+engine = create_engine(DATABASE_URL, **engine_options)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+if DATABASE_URL.get_backend_name() == "sqlite":
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_busy_timeout(
+        dbapi_connection: object,
+        _: object,
+    ) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(f"PRAGMA busy_timeout={settings.sqlite_busy_timeout_ms}")
+        finally:
+            cursor.close()
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _insert_for_connection(connection: Connection, table: object):
+    if connection.dialect.name == "sqlite":
+        return sqlite_insert(table)
+    if connection.dialect.name == "postgresql":
+        return postgresql_insert(table)
+    raise RuntimeError(
+        f"Schema migration does not support dialect {connection.dialect.name}"
+    )
+
+
+def insert_for_dialect(bind: Connection | Session, table: object):
+    dialect = bind.dialect if isinstance(bind, Connection) else bind.get_bind().dialect
+    if dialect.name == "sqlite":
+        return sqlite_insert(table)
+    if dialect.name == "postgresql":
+        return postgresql_insert(table)
+    raise RuntimeError(f"Upserts do not support dialect {dialect.name}")
 
 
 def _migrate_cancelled_status(connection: Connection) -> None:
@@ -114,143 +169,88 @@ def _migrate_cancelled_status(connection: Connection) -> None:
         connection.exec_driver_sql(sql)
 
 
+def upgrade_schema(connection: Connection) -> None:
+    from app import models  # noqa: F401
+
+    Base.metadata.create_all(bind=connection)
+    inspector = inspect(connection)
+    if not inspector.has_table("tasks"):
+        raise RuntimeError("Task table was not created by the schema migration")
+
+    task_columns = {
+        column["name"] for column in inspector.get_columns("tasks")
+    }
+    if connection.dialect.name == "sqlite":
+        if "scheduled_at" not in task_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN scheduled_at DATETIME"
+            )
+        if "enqueued_at" not in task_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN enqueued_at DATETIME"
+            )
+        _migrate_cancelled_status(connection)
+    elif connection.dialect.name == "postgresql":
+        if "scheduled_at" not in task_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN scheduled_at TIMESTAMP WITH TIME ZONE"
+            )
+        if "enqueued_at" not in task_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN enqueued_at TIMESTAMP WITH TIME ZONE"
+            )
+
+    inspector = inspect(connection)
+    dead_letter_columns = {
+        column["name"]
+        for column in inspector.get_columns("dead_letter_tasks")
+    }
+    if "redrive_count" not in dead_letter_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE dead_letter_tasks "
+            "ADD COLUMN redrive_count INTEGER NOT NULL DEFAULT 0"
+        )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS "
+        "ix_dead_letter_tasks_resolved_failed_at "
+        "ON dead_letter_tasks (resolved_at, failed_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_tasks_status_scheduled_at "
+        "ON tasks (status, scheduled_at)"
+    )
+
+    from app.models import Task, TaskCreationEvent
+
+    missing_events = select(Task.task_id, Task.created_at).where(
+        ~exists(
+            select(TaskCreationEvent.task_id).where(
+                TaskCreationEvent.task_id == Task.task_id
+            )
+        )
+    )
+    connection.execute(
+        insert(TaskCreationEvent).from_select(
+            ["task_id", "created_at"],
+            missing_events,
+        )
+    )
+
+
 def migrate_database(target_engine: Engine = engine) -> None:
     with target_engine.begin() as connection:
-        inspector = inspect(connection)
-        if inspector.has_table("tasks"):
-            columns = {
-                column["name"] for column in inspector.get_columns("tasks")
-            }
-            if "scheduled_at" not in columns:
-                connection.exec_driver_sql(
-                    "ALTER TABLE tasks ADD COLUMN scheduled_at DATETIME"
-                )
-            if "enqueued_at" not in columns:
-                connection.exec_driver_sql(
-                    "ALTER TABLE tasks ADD COLUMN enqueued_at DATETIME"
-                )
-            _migrate_cancelled_status(connection)
-
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS idempotency_records (
-                idempotency_key VARCHAR(255) NOT NULL PRIMARY KEY,
-                payload_hash VARCHAR(64) NOT NULL,
-                task_id VARCHAR(36) NOT NULL,
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS dead_letter_tasks (
-                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
-                name VARCHAR(200) NOT NULL,
-                description VARCHAR(2000),
-                priority VARCHAR(20) NOT NULL,
-                scheduled_at DATETIME,
-                original_created_at DATETIME NOT NULL,
-                max_retries INTEGER NOT NULL,
-                retry_count INTEGER NOT NULL,
-                last_error TEXT NOT NULL,
-                first_failed_at DATETIME NOT NULL,
-                failed_at DATETIME NOT NULL,
-                failure_count INTEGER NOT NULL DEFAULT 1,
-                resolved_at DATETIME
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS "
-            "ix_dead_letter_tasks_resolved_failed_at "
-            "ON dead_letter_tasks (resolved_at, failed_at)"
-        )
-        dead_letter_columns = {
-            column["name"]
-            for column in inspect(connection).get_columns("dead_letter_tasks")
-        }
-        if "redrive_count" not in dead_letter_columns:
-            connection.exec_driver_sql(
-                "ALTER TABLE dead_letter_tasks "
-                "ADD COLUMN redrive_count INTEGER NOT NULL DEFAULT 0"
-            )
-
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS task_creation_events (
-                task_id VARCHAR(36) NOT NULL PRIMARY KEY,
-                created_at DATETIME NOT NULL
-            )
-            """
-        )
-        if inspect(connection).has_table("tasks"):
-            connection.exec_driver_sql(
-                "INSERT OR IGNORE INTO task_creation_events (task_id, created_at) "
-                "SELECT task_id, created_at FROM tasks"
-            )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_task_creation_events_created_at "
-            "ON task_creation_events (created_at)"
-        )
-
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS task_executions (
-                execution_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id VARCHAR(36) NOT NULL,
-                worker_id VARCHAR(255) NOT NULL,
-                started_at DATETIME NOT NULL,
-                finished_at DATETIME,
-                duration_ms FLOAT,
-                outcome VARCHAR(20) NOT NULL DEFAULT 'running',
-                retry_attempt BOOLEAN NOT NULL DEFAULT 0,
-                error_category VARCHAR(200),
-                CONSTRAINT check_task_execution_outcome
-                    CHECK (outcome IN ('running', 'succeeded', 'failed', 'interrupted'))
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_task_executions_task_started "
-            "ON task_executions (task_id, started_at)"
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_task_executions_outcome_finished "
-            "ON task_executions (outcome, finished_at)"
-        )
-
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS workers (
-                worker_id VARCHAR(255) NOT NULL PRIMARY KEY,
-                host_name VARCHAR(255) NOT NULL,
-                process_id INTEGER NOT NULL,
-                worker_version VARCHAR(64),
-                status VARCHAR(20) NOT NULL,
-                started_at DATETIME NOT NULL,
-                last_heartbeat_at DATETIME NOT NULL,
-                current_task_id VARCHAR(36),
-                completed_task_count INTEGER NOT NULL DEFAULT 0,
-                failed_task_count INTEGER NOT NULL DEFAULT 0,
-                total_processed_task_count INTEGER NOT NULL DEFAULT 0,
-                CONSTRAINT check_worker_status
-                    CHECK (status IN ('active', 'idle', 'offline'))
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_workers_status_heartbeat "
-            "ON workers (status, last_heartbeat_at)"
-        )
-        if inspect(connection).has_table("tasks"):
-            connection.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_tasks_status_scheduled_at "
-                "ON tasks (status, scheduled_at)"
-            )
+        upgrade_schema(connection)
 
 
-class Base(DeclarativeBase):
-    pass
+def upgrade_database(target_engine: Engine = engine) -> None:
+    alembic_config = Config(str(ROOT_DIR / "alembic.ini"))
+    alembic_config.set_main_option(
+        "sqlalchemy.url",
+        settings.database_url.replace("%", "%%"),
+    )
+    with target_engine.connect() as connection:
+        alembic_config.attributes["connection"] = connection
+        command.upgrade(alembic_config, "head")
 
 
 def get_db() -> Generator[Session, None, None]:
